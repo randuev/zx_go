@@ -68,6 +68,7 @@ func TestSinescrollFrozenDisplay(t *testing.T) {
 		t.Fatalf("boot: %v", err)
 	}
 	emu.paused.Store(false)
+	emu.cpu.HaltWakeOnInt = true // v14 law: INT must wake halt in headless rigs
 	for i := 0; i < 220; i++ {
 		runOneFrameHeadless(emu, roms.ModelPlus2)
 	}

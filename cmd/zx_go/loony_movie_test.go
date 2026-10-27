@@ -40,6 +40,7 @@ func TestLoonyMovie(t *testing.T) {
 		t.Fatal(err)
 	}
 	emu.paused.Store(false)
+	emu.cpu.HaltWakeOnInt = true // v14 halt-first loop needs INT wake in direct-step rigs
 	if err := loadTapeFile(emu, "/root/nerve-workspace/demos/loony/loony.tap"); err != nil {
 		t.Fatal(err)
 	}

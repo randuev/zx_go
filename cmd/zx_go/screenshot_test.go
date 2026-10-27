@@ -77,6 +77,7 @@ func TestSaveScreenshotNext(t *testing.T) {
 		t.Fatalf("newEmulator(Next): %v", err)
 	}
 	emu.paused.Store(false)
+	emu.cpu.HaltWakeOnInt = true // v14 law: INT must wake halt in headless rigs
 	for i := 0; i < 400; i++ {
 		runOneFrameHeadless(emu, roms.ModelNext)
 	}

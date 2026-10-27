@@ -79,6 +79,7 @@ func TestBalatrocStackRing(t *testing.T) {
 	}
 	installTapeTrap(emu)
 	emu.paused.Store(false)
+	emu.cpu.HaltWakeOnInt = true // v14 law: INT must wake halt in headless rigs
 	for i := 0; i < 200; i++ {
 		runOneFrameHeadless(emu, roms.ModelPlus2)
 	}

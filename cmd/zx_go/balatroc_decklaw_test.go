@@ -56,6 +56,7 @@ func TestBalatrocDeckLawPlus2(t *testing.T) {
 		t.Fatal(err)
 	}
 	emu.paused.Store(false)
+	emu.cpu.HaltWakeOnInt = true // v14 law: INT must wake halt in headless rigs
 	for i, v := range core {
 		emu.mem.Write(coreAddr+uint16(i), v)
 	}

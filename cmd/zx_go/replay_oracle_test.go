@@ -737,6 +737,7 @@ func oracleTilemapDemoMachine(t *testing.T, model roms.SpectrumModel) *emulator 
 	}
 	emu := quietEmulator(t, model)
 	emu.paused.Store(false)
+	emu.cpu.HaltWakeOnInt = true // v14 law: INT must wake halt in headless rigs
 	run := func(frames int) {
 		for i := 0; i < frames; i++ {
 			runOneFrameHeadless(emu, model)

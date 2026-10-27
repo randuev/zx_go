@@ -30,6 +30,7 @@ func TestProbePlotPlus2(t *testing.T) {
 		t.Fatalf("newEmulator(+2): %v", err)
 	}
 	emu.paused.Store(false)
+	emu.cpu.HaltWakeOnInt = true // v14 law: INT must wake halt in headless rigs
 
 	// Boot to BASIC prompt like a real +2 before RANDOMIZE USR.
 	for i := 0; i < 220; i++ {
@@ -148,6 +149,7 @@ func TestProbePlotPlus2(t *testing.T) {
 		// resume
 		nextStop++
 		emu.paused.Store(false)
+	emu.cpu.HaltWakeOnInt = true // v14 law: INT must wake halt in headless rigs
 	}
 	// final halt reached within a frame of last resume
 	runOneFrameHeadless(emu, roms.ModelPlus2)

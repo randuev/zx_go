@@ -18,6 +18,7 @@ func TestBoardtestTailSpy(t *testing.T) {
 	t.Cleanup(func() { cliFlagsActive = prev })
 	emu, _ := newEmulator(roms.ModelPlus2)
 	emu.paused.Store(false)
+	emu.cpu.HaltWakeOnInt = true // v14 law: INT must wake halt in headless rigs
 	for i := 0; i < 220; i++ {
 		runOneFrameHeadless(emu, roms.ModelPlus2)
 	}
@@ -77,6 +78,7 @@ func TestBoardtestAttrTail(t *testing.T) {
 	t.Cleanup(func() { cliFlagsActive = prev })
 	emu, _ := newEmulator(roms.ModelPlus2)
 	emu.paused.Store(false)
+	emu.cpu.HaltWakeOnInt = true // v14 law: INT must wake halt in headless rigs
 	for i := 0; i < 220; i++ {
 		runOneFrameHeadless(emu, roms.ModelPlus2)
 	}

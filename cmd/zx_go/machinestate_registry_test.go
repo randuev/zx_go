@@ -147,6 +147,7 @@ func TestStateRegistryCaptureRestoreRoundTrips(t *testing.T) {
 		t.Run(roms.GetModelName(model), func(t *testing.T) {
 			emu := quietEmulator(t, model)
 			emu.paused.Store(false)
+	emu.cpu.HaltWakeOnInt = true // v14 law: INT must wake halt in headless rigs
 			for i := 0; i < 60; i++ {
 				runOneFrameHeadless(emu, model)
 			}

@@ -18,6 +18,7 @@ func TestAttChipDump(t *testing.T) {
 	emu, err := newEmulator(roms.ModelPlus2)
 	if err != nil { t.Fatal(err) }
 	emu.paused.Store(false)
+	emu.cpu.HaltWakeOnInt = true // v14 law: INT must wake halt in headless rigs
 	for i := 0; i < 220; i++ { runOneFrameHeadless(emu, roms.ModelPlus2) }
 	for i, v := range bin { emu.mem.Write(0x8000+uint16(i), v) }
 	emu.cpu.SP = 0xBF00

@@ -49,6 +49,7 @@ func TestBalatrocBoot48fPlus2(t *testing.T) {
 	qctr := balSym("qctr")
 	const vectab = 0x5B00
 	emu.paused.Store(false)
+	emu.cpu.HaltWakeOnInt = true // v14 law: INT must wake halt in headless rigs
 	for i := 0; i < 200; i++ {
 		runOneFrameHeadless(emu, roms.ModelPlus2)
 	}

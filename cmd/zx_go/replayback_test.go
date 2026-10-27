@@ -28,6 +28,7 @@ func TestTimeTravelCheckpointIsTheWholeMachine(t *testing.T) {
 		t.Run(roms.GetModelName(model), func(t *testing.T) {
 			emu := quietEmulator(t, model)
 			emu.paused.Store(false)
+	emu.cpu.HaltWakeOnInt = true // v14 law: INT must wake halt in headless rigs
 			for i := 0; i < 60; i++ {
 				runOneFrameHeadless(emu, model)
 			}
@@ -383,6 +384,7 @@ func TestReplayStepBackWritesNoCheckpointsForTheInstantsItRepeats(t *testing.T) 
 func TestReplayStepBackWithoutACheckpointIsAnError(t *testing.T) {
 	emu := quietEmulator(t, roms.Model48K)
 	emu.paused.Store(false)
+	emu.cpu.HaltWakeOnInt = true // v14 law: INT must wake halt in headless rigs
 	for i := 0; i < 20; i++ {
 		runOneFrameHeadless(emu, roms.Model48K)
 	}

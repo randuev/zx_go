@@ -86,6 +86,7 @@ func TestSwitchToNextFromClassicReachesWelcome(t *testing.T) {
 			}
 			emu.reboot()
 			emu.paused.Store(false)
+	emu.cpu.HaltWakeOnInt = true // v14 law: INT must wake halt in headless rigs
 
 			if !bootReachesWelcome(t, emu) {
 				t.Errorf("switch %s→Next did not reach NextZXOS welcome idle: PC=$%04X IFF1=%v Halted=%v (testcard/stuck)",

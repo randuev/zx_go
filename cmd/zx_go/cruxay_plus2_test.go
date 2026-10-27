@@ -124,6 +124,7 @@ func TestCruxayPlus2Run(t *testing.T) {
 		t.Fatalf("newEmulator(+2): %v", err)
 	}
 	emu.paused.Store(false)
+	emu.cpu.HaltWakeOnInt = true // v14 law: INT must wake halt in headless rigs
 
 	// Boot the +2 ROM to its BASIC prompt so paging/screen are in the
 	// state RANDOMIZE USR starts from.
@@ -232,6 +233,7 @@ func TestCruxayPlus2Run(t *testing.T) {
 		})
 		fmt.Printf("cruxay +2 live debugger on :%d — demo poked at $%04X, escape catcher armed (code $8000-$8D1E)\n", port, loadAddr)
 		emu.paused.Store(false)
+	emu.cpu.HaltWakeOnInt = true // v14 law: INT must wake halt in headless rigs
 		for {
 			if escDone {
 				fmt.Printf("ESCAPE CAUGHT: last-good PC=$%04X -> bad PC=$%04X (SP=$%04X AF=%02X%02X BC=$%04X DE=$%04X HL=$%04X IX=$%04X IY=$%04X I=$%02X IM=%d IFF1=%v insns=%d)\n",

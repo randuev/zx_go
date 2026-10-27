@@ -48,6 +48,7 @@ func TestBalatrocRunPlateProbe(t *testing.T) {
 		t.Fatal(err)
 	}
 	emu.paused.Store(false)
+	emu.cpu.HaltWakeOnInt = true // v14 law: INT must wake halt in headless rigs
 	runF := func(n int) {
 		for i := 0; i < n; i++ {
 			runOneFrameHeadless(emu, roms.ModelPlus2)

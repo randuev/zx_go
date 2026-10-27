@@ -28,6 +28,7 @@ func TestAYWavRepro(t *testing.T) {
 		t.Fatal(err)
 	}
 	emu.paused.Store(false)
+	emu.cpu.HaltWakeOnInt = true // v14 law: INT must wake halt in headless rigs
 	// AY channel A tone ~440 Hz: period = 1773456/440/16 ≈ 251 -> coarse
 	// exact tone via regs 4,5: fine+coarse, period P: f=1.7734MHz/(16P).
 	// 440 Hz -> P ≈ 251. regs: R4 = fine (P&255), R5 = coarse (P>>8).

@@ -39,6 +39,7 @@ func TestLoonyNative(t *testing.T) {
 		t.Fatal(err)
 	}
 	emu.paused.Store(false)
+	emu.cpu.HaltWakeOnInt = true // v14 law: INT must wake halt in headless rigs
 	if err := loadTapeFile(emu, "/root/nerve-workspace/demos/loony/loony.tap"); err != nil {
 		t.Fatal(err)
 	}
