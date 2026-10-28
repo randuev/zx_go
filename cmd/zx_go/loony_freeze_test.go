@@ -83,9 +83,21 @@ func TestLoonyFreeze(t *testing.T) {
 		t.Fatal("native land never happened")
 	}
 	t.Logf("native landed frame %d", 0)
-	// verify pristine code bytes before arming
-	if b := emu.mem.Read(0x80C0); b != 0xE3 {
-		t.Fatalf("pre-run byte $80C0=$%02X (expected $E3 CALL) — already corrupt on land?", b)
+	// verify pristine loop prologue before arming: loop head must be
+	// ld a,(bcol) (3A lo 89) and the prologue must contain HALT ($76).
+	// v14.2: addresses move every build — derive from syms, never hardcode.
+	lp := syms["loop"]
+	if got := emu.mem.Read(lp); got != 0x3A {
+		t.Fatalf("loop+$0=$%02X (want $3A ld a,(bcol)) — code page already corrupt?", got)
+	}
+	sawHalt := false
+	for o := 0; o < 0x24; o++ {
+		if emu.mem.Read(lp+uint16(o)) == 0x76 {
+			sawHalt = true
+		}
+	}
+	if !sawHalt {
+		t.Fatalf("no HALT($76) within loop+$0..$24 — wrong loop landing?")
 	}
 
 	var poisonPC uint16
@@ -138,11 +150,13 @@ func TestLoonyFreeze(t *testing.T) {
 			}
 		}
 		runOneFrameHeadless(emu, roms.ModelPlus2)
-		b1 := emu.mem.Read(0x80C0)
-		b2 := emu.mem.Read(0x80C1)
-		if (b1 != 0xE3 || b2 != 0x81) && mism == 0 {
-			t.Errorf("CODE PAGE SHIFTED at frame %d: $80C0=$%02X $80C1=$%02X (bin E3 81) t=$%02X ttli=$%02X",
-				fr, b1, b2, emu.mem.Read(syms["t"]), emu.mem.Read(syms["ttli"]))
+		// v14.2: landmark from syms — loop head must stay ld a,(bcol)
+		// (3A bcolLo bcolHi). Old E3 81 @ $80C0 was a jp-(hl)-era hardcode.
+		b1 := emu.mem.Read(lp)
+		b2 := emu.mem.Read(lp + 2)
+		if (b1 != 0x3A || b2 != byte(syms["bcol"]>>8)) && mism == 0 {
+			t.Errorf("CODE PAGE SHIFTED at frame %d: loop=$%04X got $%02X $%02X (want 3A .. %02X) t=$%02X tx=$%02X",
+				fr, lp, b1, b2, byte(syms["bcol"]>>8), emu.mem.Read(syms["t"]), emu.mem.Read(syms["tx"]))
 			mism++
 		}
 	}

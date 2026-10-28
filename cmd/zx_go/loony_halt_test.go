@@ -48,11 +48,17 @@ func TestLoonyHaltWake(t *testing.T) {
 	installTapeTrap(emu)
 
 	// native boot to a done state: let ROM run; poll for CODE at $8000.
+	// v14.2: must inject ENTER at the Amstrad menu — trap never arms
+	// without a keypress (older builds landed on a fast-load fluke).
 	landed := false
 	for f := 0; f < 900 && !landed; f++ {
+		if f == 40 {
+			emu.kbd.PressMatrixKey(6, 0x01, true)
+		}
 		runOneFrameHeadless(emu, roms.ModelPlus2)
 		if emu.mem.Read(0x8000) == 0xF3 {
 			landed = true
+			emu.kbd.PressMatrixKey(6, 0x01, false)
 			t.Logf("native landed at frame %d insns=%d t=%d", f, 0, emu.mem.Read(syms["t"]))
 		}
 	}
