@@ -1515,7 +1515,19 @@ func (u *ULA) readPortInternal(addr uint16) (byte, bool) {
 		}
 	}
 
-	if addr&0x01 == 0 { // Port 0xFE
+	// Classic Sinclair keyboard strobes rows via port-ADDRESS bits 0-4
+	// (inverted): $FE/$FD/$FB/$F7/$EF are all valid row reads on real
+	// +2 grey hardware — demos like cruxay v20c sweep the 5 row ports
+	// at IN time with B=0. Previously only even ports decoded, so the
+	// odd row ports fell through to the floating-bus model and demos
+	// read phantom keys (deterministic ghost => spurious quit). Decode
+	// any port whose low byte drives at least one row line low, while
+	// still yielding to the AY latch ($xxFD pattern, A1=0 with A15:A14
+	// set) and Kempston (low byte bits 0-4 all high).
+	lowByte := byte(addr)
+	sinclairKbd := addr&0x01 == 0 ||
+		(lowByte&0x1F != 0x1F && addr&0xC000 == 0x0000)
+	if sinclairKbd { // Port 0xFE + odd row strobes $FD/$FB/$F7/$EF
 		// Per ZX Spectrum ULA spec: bits 0-4 are the keyboard
 		// matrix half-row, bit 5 is reserved (reads 1), bit 6 is
 		// the tape EAR signal (0 normally, 1 when TapeIn drives it),

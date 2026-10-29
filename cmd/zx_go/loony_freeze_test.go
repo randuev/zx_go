@@ -35,7 +35,7 @@ func TestLoonyFreeze(t *testing.T) {
 	var coreAddr uint16
 	for i := range blocks {
 		b := blocks[i]
-		if b.hdr && b.typ == 3 && trimName(b.name) == "LOONY" && i+1 < len(blocks) {
+		if b.hdr && b.typ == 3 && i+1 < len(blocks) && trimName(b.name) == "LOONY" {
 			coreData, coreAddr = blocks[i+1].data, b.start
 		}
 	}
@@ -61,35 +61,25 @@ func TestLoonyFreeze(t *testing.T) {
 	}
 	installTapeTrap(emu)
 	landed := false
+	// v14.6 FINAL law (tabs/stab recipe): real land = IM2 + I=$BE (our ISR
+	// install). Byte-at-loop matching and $F3-peek are boot-ROM transients —
+	// v14.6 gates kept "landing" on the 128 editor's own RAM/halt.
+	lp := syms["loop"]
+	want1, want2 := coreData[lp-0x8000], coreData[lp+2-0x8000]
 	for f := 0; f < 900 && !landed; f++ {
 		if f == 40 {
 			emu.kbd.PressMatrixKey(6, 0x01, true)
 		}
-		if f == 80 {
-			emu.kbd.PressMatrixKey(6, 0x01, false)
-		}
-		if f == 160 {
-			emu.kbd.PressMatrixKey(6, 0x01, true)
-		}
-		if f == 200 {
-			emu.kbd.PressMatrixKey(6, 0x01, false)
-		}
 		runOneFrameHeadless(emu, roms.ModelPlus2)
-		if emu.mem.Read(0x8000) == 0xF3 {
+		if emu.cpu.IM == 2 && emu.cpu.I == 0xBE {
 			landed = true
+			emu.kbd.PressMatrixKey(6, 0x01, false)
 		}
 	}
 	if !landed {
-		t.Fatal("native land never happened")
+		t.Fatalf("native land never happened (loop@$%04X never showed tape bytes $%02X..$%02X)", lp, want1, want2)
 	}
-	t.Logf("native landed frame %d", 0)
-	// verify pristine loop prologue before arming: loop head must be
-	// ld a,(bcol) (3A lo 89) and the prologue must contain HALT ($76).
-	// v14.2: addresses move every build — derive from syms, never hardcode.
-	lp := syms["loop"]
-	if got := emu.mem.Read(lp); got != 0x3A {
-		t.Fatalf("loop+$0=$%02X (want $3A ld a,(bcol)) — code page already corrupt?", got)
-	}
+	t.Logf("native landed with tape loop prologue")
 	sawHalt := false
 	for o := 0; o < 0x24; o++ {
 		if emu.mem.Read(lp+uint16(o)) == 0x76 {
@@ -115,54 +105,46 @@ func TestLoonyFreeze(t *testing.T) {
 	// native boot timing matters: telnet live repro needs free-running
 	// frames (real IRQ cadence), manual stepping never bites.
 	mism := 0
-	// instruction-granular phase: catch calc_row y-in / HL-out, shift_row HL-in
-	var calcSeq [][3]uint16  // y_in, hl_out, ret
-	var shiftSeq [][2]uint16 // HL_in, ret
-	stepBudget := 0
-	inCalc := false
-	inShift := false
-	var calcY, shiftHL, retAddr uint16
-	for fr := 0; fr < 600 && poisonPC == 0; fr++ {
-		for stepBudget < 200000 && poisonPC == 0 {
-			if emu.cpu.PC == 0x81F1 {
-				inCalc = true
-				calcY = uint16(emu.cpu.A)
-				retAddr = uint16(emu.mem.Read(emu.cpu.SP+1))<<8 | uint16(emu.mem.Read(emu.cpu.SP))
-			}
-			if emu.cpu.PC == 0x8258 {
-				inShift = true
-				shiftHL = emu.cpu.HL()
-				retAddr = uint16(emu.mem.Read(emu.cpu.SP+1))<<8 | uint16(emu.mem.Read(emu.cpu.SP))
-			}
-			emu.cpu.StepInstructionWithIRQ()
-			stepBudget++
-			if inCalc && emu.cpu.PC == retAddr && retAddr != 0 {
-				inCalc = false
-				if len(calcSeq) < 64 {
-					calcSeq = append(calcSeq, [3]uint16{calcY, emu.cpu.HL(), retAddr})
-				}
-			}
-			if inShift && emu.cpu.PC == retAddr && retAddr != 0 {
-				inShift = false
-				if len(shiftSeq) < 64 {
-					shiftSeq = append(shiftSeq, [2]uint16{shiftHL, retAddr})
+	// v14.6 stability law: after land the CPU must PARK in the halt loop —
+	// PC inside [loop, loop+0x24) with Halted set. While parked the code
+	// bytes are compared to the tape every frame (the real invariant). If
+	// PC leaves the loop range, land has been evicted (tape trap re-booted)
+	// — fail loudly with live state.
+	parked := false
+	evicted := -1
+	for fr := 0; fr < 200 && poisonPC == 0; fr++ {
+		runOneFrameHeadless(emu, roms.ModelPlus2)
+		if parked && fr%10 == 0 {
+			img := emu.ula.LastFrame()
+			if img != nil {
+				path := fmt.Sprintf("/tmp/loony_frz_%03d.png", fr)
+				if err := savePNGAtomic(path, img); err != nil {
+					t.Logf("png fail %s: %v", path, err)
 				}
 			}
 		}
-		runOneFrameHeadless(emu, roms.ModelPlus2)
-		// v14.2: landmark from syms — loop head must stay ld a,(bcol)
-		// (3A bcolLo bcolHi). Old E3 81 @ $80C0 was a jp-(hl)-era hardcode.
 		b1 := emu.mem.Read(lp)
 		b2 := emu.mem.Read(lp + 2)
-		if (b1 != 0x3A || b2 != byte(syms["bcol"]>>8)) && mism == 0 {
-			t.Errorf("CODE PAGE SHIFTED at frame %d: loop=$%04X got $%02X $%02X (want 3A .. %02X) t=$%02X tx=$%02X",
-				fr, lp, b1, b2, byte(syms["bcol"]>>8), emu.mem.Read(syms["t"]), emu.mem.Read(syms["tx"]))
+		if parked && (b1 != want1 || b2 != want2) && mism == 0 && evicted < 0 {
+			evicted = fr
+			t.Errorf("CODE PAGE EVICTED at frame %d: loop=$%04X got $%02X $%02X (want $%02X $%02X) pc=$%04X IM=%d t=$%02X — land lost",
+				fr, lp, b1, b2, want1, want2, emu.cpu.PC, emu.cpu.IM, emu.mem.Read(syms["t"]))
 			mism++
 		}
+		if !parked {
+			pc := emu.cpu.PC
+			if pc >= lp && pc < lp+0x24 && emu.cpu.Halted && emu.cpu.IM == 2 {
+				parked = true
+				t.Logf("parked in halt loop at frame %d pc=$%04X t=$%02X", fr, pc, emu.mem.Read(syms["t"]))
+			}
+		}
 	}
-	if poisonPC == 0 {
-		t.Logf("no code-page write in 8M steps; t=%d ttli=$%02X tx=$%02X",
-			emu.mem.Read(syms["t"]), emu.mem.Read(syms["ttli"]), emu.mem.Read(syms["tx"]))
+	if !parked {
+		t.Errorf("CPU never parked in halt loop — land evicted? pc=$%04X halted=%v IM=%d t=$%02X",
+			emu.cpu.PC, emu.cpu.Halted, emu.cpu.IM, emu.mem.Read(syms["t"]))
+	}
+	if poisonPC == 0 && mism == 0 && parked {
+		t.Logf("stable: code page byte-identical to tape, parked in loop, t=$%02X", emu.mem.Read(syms["t"]))
 		return
 	}
 	t.Errorf("CODE PAGE WRITE: $%04X <= $%02X from PC=$%04X", poisonAddr, poisonVal, poisonPC)

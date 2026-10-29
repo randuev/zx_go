@@ -61,6 +61,33 @@ func TestLoonyTabsIntact(t *testing.T) {
 		t.Fatal(err)
 	}
 	emu.paused.Store(false)
+	// v14.5 regression hunter: who zeroes melTab head?
+	type zw struct {
+		pc, addr uint16
+		val      byte
+		landed   bool
+		fr       int
+		hl, ix   uint16
+		e, b     byte
+		note     string
+	}
+	var zeros []zw
+	landSeen := false
+	curFrame := 0
+	emu.mem.WriteObserver = func(addr uint16, val byte, pc uint16) {
+		if addr == 0x8A25 || addr == 0x8A26 {
+			fmt.Printf("SNAPP-W pc=$%04X addr=$%04X val=$%02X ix=$%04X hl=$%04X ry=%02X ry2=%02X passI=%02X u_nb=%02X\n", emu.cpu.PC, addr, val, emu.cpu.IX, emu.cpu.HL(), emu.mem.Read(0x8943), emu.mem.Read(0x8944), emu.mem.Read(0x8A27), emu.mem.Read(0x8A28))
+		}
+		if addr >= 0x9690 && addr <= 0x9717 && len(zeros) < 4000 {
+			w := zw{pc: emu.cpu.PC, addr: addr, val: val, landed: landSeen, fr: curFrame, hl: emu.cpu.HL(), ix: emu.cpu.IX, e: emu.cpu.E, b: emu.cpu.B}
+			if addr >= 0x9680 && addr <= 0x96B0 {
+				w.note = fmt.Sprintf("snapP=%02X%02X passI=%02X u_nb=%02X ry=%02X ry2=%02X sp=%04X scrbase=%02X",
+					emu.mem.Read(0x8A26), emu.mem.Read(0x8A25), emu.mem.Read(0x8A27),
+					emu.mem.Read(0x8A28), emu.mem.Read(0x8A41), emu.mem.Read(0x8A42), emu.cpu.SP, emu.mem.Read(0x8A2B))
+			}
+			zeros = append(zeros, w)
+		}
+	}
 	if err := loadTapeFile(emu, "/root/nerve-workspace/demos/loony/loony.tap"); err != nil {
 		t.Fatal(err)
 	}
@@ -70,29 +97,60 @@ func TestLoonyTabsIntact(t *testing.T) {
 		if f == 40 {
 			emu.kbd.PressMatrixKey(6, 0x01, true)
 		}
+		curFrame = f
 		runOneFrameHeadless(emu, roms.ModelPlus2)
 		if emu.cpu.IM == 2 && emu.cpu.I == 0xBE {
 			landed = true
+			landSeen = true
 			emu.kbd.PressMatrixKey(6, 0x01, false)
 		}
 	}
 	if !landed {
+		for _, z := range zeros {
+			fmt.Printf("ZWR pc=$%04X addr=$%04X val=$%02X\n", z.pc, z.addr, z.val)
+		}
 		t.Fatal("no land")
 	}
-	// melTab($968F)..blinkTab($970F)..dataEnd($9716) all sit in FIXED
-	// bank 2 = pages 4 ($8000-$9FFF) / 5 ($A000-$BFFF).
-	p4 := emu.mem.RAM8KPage(4)
-	p5 := emu.mem.RAM8KPage(5)
-	rd := func(i int) byte {
-		if i < 0x2000 {
-			return p4[i]
+	nl := 0
+	for _, z := range zeros {
+		if z.landed {
+			nl++
+			if nl <= 40 {
+				fmt.Printf("POST pc=$%04X addr=$%04X val=$%02X\n", z.pc, z.addr, z.val)
+			}
 		}
-		return p5[i-0x2000]
 	}
+	fmt.Printf("post-land writes to table window: %d (log=%d)\n", nl, len(zeros))
+	for _, z := range zeros {
+		if z.addr >= 0x969C && z.addr <= 0x96AC {
+			if z.note != "" {
+				fmt.Printf("CAP f=%d pc=$%04X hl=$%04X ix=$%04X b=%02X %s\n", z.fr, z.pc, z.hl, z.ix, z.b, z.note)
+			}
+		}
+	}
+	fmt.Printf("RAM@land $969C..$96AB: ")
+	for a := 0x969C; a <= 0x96AB; a++ {
+		fmt.Printf("%02X ", emu.mem.Read(uint16(a)))
+	}
+	fmt.Println()
+	// keep watching through gameplay — the zeroer may strike post-land
+	for f := 0; f < 40; f++ {
+		runOneFrameHeadless(emu, roms.ModelPlus2)
+	}
+	emu.mem.WriteObserver = nil
+	fmt.Printf("table-window writes total (pre+post land): %d\n", len(zeros))
+	for _, z := range zeros {
+		fmt.Printf("  pc=$%04X addr=$%04X val=$%02X\n", z.pc, z.addr, z.val)
+	}
+	// v14.4 tabs lived in FIXED bank 2; with v14.5 double-buffer the $8000
+	// slot is STILL fixed bank 2, but read through the live window so the
+	// comparison cannot be fooled by physical-page indexing.
+	rd := func(i int) byte { return emu.mem.Read(uint16(codeStart) + uint16(i)) }
 	mel, blink := syms["melTab"], syms["blinkTab"]
 	if mel == 0 || blink == 0 {
 		t.Fatal("syms missing")
 	}
+	fmt.Printf("land mmu: $8000slot=%02X $C000slot=%02X\n", emu.mem.GetMMU(4), emu.mem.GetMMU(6))
 	melOff := int(mel - codeStart)
 	blinkOff := int(blink - codeStart)
 	end := len(code)

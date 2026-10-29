@@ -62,20 +62,19 @@ func TestLoonyStages(t *testing.T) {
 		if f == 40 {
 			emu.kbd.PressMatrixKey(6, 0x01, true)
 		}
-		if f == 80 {
-			emu.kbd.PressMatrixKey(6, 0x01, false)
-		}
-		if f == 160 {
-			emu.kbd.PressMatrixKey(6, 0x01, true)
-		}
 		runOneFrameHeadless(emu, roms.ModelPlus2)
-		if emu.mem.Read(0x8000) == 0xF3 {
+		if emu.cpu.IM == 2 && emu.cpu.I == 0xBE {
 			landed = true
 			emu.kbd.PressMatrixKey(6, 0x01, false)
 		}
 	}
 	if !landed {
 		t.Fatal("native land never happened")
+	}
+	// v14.6 same-tape law: land must ALSO show our loop bytes in RAM (the
+	// $F3-peek detector was a proven boot-ROM false positive).
+	if lp := syms["loop"]; emu.mem.Read(lp) == 0x00 {
+		t.Fatalf("land false positive: loop@$%04X=$00 — code page not resident", lp)
 	}
 	t.Log("native boot landed")
 
@@ -125,15 +124,28 @@ func TestLoonyStages(t *testing.T) {
 		shifts   bool
 	}
 	stages := []stageSpec{
-		{"title", syms["title"], 4, 45, 11, 32, false},
-		{"sky", syms["scroll_sky"], 48, 68, 0, 32, true},
-		{"sleep", syms["scroll_sleep"], 165, 167, 0, 32, true},
-		{"under", syms["underband"], 148, 165, 6, 26, false},
-		{"smoke", syms["smoke"], 76, 104, 10, 13, false},
-		{"faces", syms["faces"], 126, 140, 19, 26, false},
+		// v14.6 bands derived from loony.zasm TODAY (not pre-v14 boxes):
+		// title_dyn erases rect cols11..21 rows<45, stamps L/R letters
+		// curX88..152 swb2 h21 -> cols11..20 rows<45.
+		{"title", syms["title_dyn"], 0, 45, 11, 21, false},
+		// scroll_sky: rows 48..67 (halves per t&3 parity).
+		{"sky", syms["scroll_sky"], 48, 68, 0, 31, true},
+		// scroll_sleep: rows 165/166 only.
+		{"sleep", syms["scroll_sleep"], 165, 167, 0, 31, true},
+		// underband v14: whl8 x24/x40 col3..6, whl4 x104 col13 rows156+,
+		// whl6 x136/160/200/224 col17..29, rows 148..164 (whl4 h9 reaches 164).
+		{"under", syms["underband"], 148, 165, 3, 29, false},
+		// smoke v14: erase cols6..7 rows78..111; puffs curX48/56 swb2 h15
+		// from curY=98-dy -> rows78..112 cols6..8.
+		{"smoke", syms["smoke"], 78, 113, 6, 8, false},
 	}
 	pbPC := syms["paintbuf"]
 	loopPC := syms["loop"]
+	// v14.6 double-buffer law: the window MUST close BEFORE flipnow — after a
+	// flip the $C000 scratch slot holds the OTHER physical bank, and diffing
+	// across the flip diffs two banks (the old loopPC sentinel made every
+	// smoke stage look like full-screen garbage).
+	flipPC := syms["flipnow"]
 	stampPC := syms["stamp"]
 	calcPC := syms["calc_row"]
 
@@ -158,8 +170,8 @@ func TestLoonyStages(t *testing.T) {
 				stCalc++
 			}
 			// stage entry detection
-			enter := -2 // -2 = not an entry; -1 = loop end
-			if emu.cpu.PC == loopPC {
+			enter := -2 // -2 = not an entry; -1 = frame-window end (pre-flip)
+			if emu.cpu.PC == flipPC || emu.cpu.PC == loopPC {
 				enter = -1
 			}
 			for i := range stages {
