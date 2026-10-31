@@ -2162,7 +2162,21 @@ func (m *Memory) PageMemory(val byte) {
 		// bits to a 7-bit bank (zxnext.vhd: port_7ffd_bank =
 		// port_dffd_reg(3:0) & port_7ffd_reg(2:0)). portDFFD defaults to 0,
 		// so classic 128K machines are unaffected.
-		ramPage := int(m.portDFFD)<<3 | int(val&0x07)
+		//
+		// CLASSIC 128K/+2/+2A/+3 INVERT the bank-select bits at the ASIC:
+		// the page at $C000 is bank (7 - (val & 7)), NOT the bits verbatim.
+		// This is the compatibility trick that keeps 48K software (which never
+		// touches $7FFD, leaving bits=0) seeing RAM at $C000. The Next is
+		// the odd one out — it uses bits 0-2 DIRECT (zxnext.vhd). v14 loony
+		// proved this gap on real +2 hardware 2026-11-01: OUT $07 maps
+		// bank 0 on hardware (not bank 7 as emulated), so double-buffered
+		// paint landed in a never-displayed bank and flips displayed raw
+		// RAM-test garbage. Only gate: non-Next models invert.
+		ramBits := int(val & 0x07)
+		if m.currentModel != roms.ModelNext {
+			ramBits = 7 - ramBits
+		}
+		ramPage := int(m.portDFFD)<<3 | ramBits
 		m.memoryPageReadMap[3] = ramPage
 		m.memoryPageWriteMap[3] = ramPage
 		// zxnext.vhd:4677-4681: MMU6/7 are reloaded from port_7ffd_bank
