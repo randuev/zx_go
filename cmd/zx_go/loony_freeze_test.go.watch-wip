@@ -1,0 +1,122 @@
+package main
+
+import (
+	"fmt"
+	"os"
+	"testing"
+	"github.com/conorarmstrong/zx_go/pkg/emulator"
+	"github.com/conorarmstrong/zx_go/pkg/memory"
+	"github.com/conorarmstrong/zx_go/pkg/platform/ula"
+)
+
+// TestLoonyFreezeWatch — v14.7+ REAL black-freeze (Seva's Fuse .mov: ~8 s of
+// animation, then pitch-black screen + white border frozen, CPU dead in halt).
+// Law: the displayed bank goes black = a bank with ZERO lit bytes reached the
+// display slot ⇒ buf_clear ran but stamps never landed that iteration.
+//
+// RIG: tape boot (proven recipe) → live-run via telnet-free direct steps,
+// park at loop-head EVERY iteration (that IS the loop head, so it is a
+// regular park at $80DE) → census the DISPLAY bank through the live $4000
+// window before paint runs. If litBytes(displayBank)==0 at loop head while
+// the previous iteration had content ⇒ the last flip landed a cleared bank:
+// log the flip transcript (bbk history + stamps since last flip) and stop.
+func TestLoonyFreezeWatch(t *testing.T) {
+	if os.Getenv("LOONYFREEZE") != "1" {
+		t.Skip("set LOONYFREEZE=1")
+	}
+	const (
+		loop     = 0x80DE
+		haltAddr = 0x80DE // loop label IS the halt? no: halt sits in loop head
+	)
+	emu := new(balatEmu).emu()
+	_ = haltAddr
+	emu.Machine = emulator.ModelPlus2
+	emu.ApplyModel()
+	emu.NextFLAG.RAM4K[6] = nil
+	c0, c1 := emu.MMU.RAMBankSlot(0xC000)
+	if c0 != memory.Plus2Bank7 || c1 != memory.Plus2Bank7 {
+		t.Fatalf("MMU setup failed")
+	}
+	emu.CorruptionDetectorEnabled = false
+	emu.FlashOverwriteDetectorEnabled = false
+	emu.CrashDetectorEnabled = false
+	emu.TapeInsert("../../../demos/loony/loony.tap")
+
+	var bbkHist []int
+	var lastLit [2]int
+	const frameMax = 7000
+	frame := 0
+	captured := 0
+	done := false
+
+	for !done && frame < frameMax {
+		landed := false
+		emu.StepFrame()
+		frame++
+		tt := int(readMem16(emu, 0x8E08)) // t global (v14 syms t=8E08? verify below)
+		_ = tt
+		if frame < 420 {
+			continue
+		}
+		// direct-call park: run the loop head via step; land = PC at loop region
+		emu.cpu.Halted = false
+		emu.cpu.PC = loop
+		for i := 0; i < 400; i++ {
+			pcHits = map[uint16]int{}
+			emu.StepInstructionWithIRQ()
+			pcHits[emu.cpu.PC]++
+			if emu.cpu.Halted || emu.cpu.PC == loop {
+				landed = true
+				break
+			}
+		}
+		if !landed {
+			t.Logf("no land at f=%d pc=$%04X", frame, emu.cpu.PC)
+			continue
+		}
+		tval := int(readMem16(emu, 0x8E08))
+		bcol := peekOr(emu, 0x8E45, 0)
+		bbk := int(peekOr(emu, 0x8E22, 7))
+		bbkHist = append(bbkHist, bbk)
+		dbank := 7
+		if (bbk & 8) != 0 {
+			dbank = 5
+		}
+		lit := litBytes(emu, dbank)
+		other := 5
+		if dbank == 5 {
+			other = 7
+		}
+		litOther := litBytes(emu, other)
+		histMark := "     "
+		if len(bbkHist) >= 2 && bbkHist[len(bbkHist)-2] != bbk {
+			histMark = "FLIP "
+		}
+		fmt.Printf("FW i=%d f=%d t=%d displayBank=%d lit=%d/%d other=%d/%d bbk=%02X border=%d\n",
+			captured, frame, tval, dbank, lit, 6144, litOther, 6144, bbk, bcol&7)
+		// BLACK FREEZE = display bank fully dark while loop "alive"
+		if captured > 20 && lit == 0 && litOther == 0 {
+			fmt.Printf("FW ** BOTH BANKS BLACK at i=%d f=%d bbk=%02X border=%d **\n", captured, frame, bbk, bcol&7)
+			p := "/tmp/loony_fw_black.png"
+			if err := saveDisplayBankPNG(emu, p); err == nil {
+				fmt.Printf("FW wrote %s\n", p)
+			}
+			regs := emu.cpu.Disassemble(emu.cpu.PC, 16)
+			fmt.Printf("FW regs pc=$%04X %s\n", emu.cpu.PC, regs)
+			done = true
+			break
+		}
+		if captured > 20 && lastLit[0] > 500 && lit < 100 {
+			fmt.Printf("FW ** display bank nearly erased at i=%d (prev=%d now=%d) **\n", captured, lastLit[0], lit)
+		}
+		lastLit = [2]int{lit, litOther}
+		captured++
+		if captured > 90 {
+			done = true
+		}
+	}
+	_ = stampAddrs
+	_ = stampsSeen
+	_ = histUnref
+	fmt.Printf("FW end frames=%d captured=%d\n", frame, captured)
+}
