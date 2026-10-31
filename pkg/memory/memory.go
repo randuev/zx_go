@@ -338,6 +338,18 @@ type Memory struct {
 	// guest's $1FFD special-mode writes were made and honoured
 	// (the development log). Set via SetPagingTracer.
 	pagingTracer PagingTracer
+
+	// screenFlipObserver, when non-nil, fires when a classic $7FFD
+	// write ACTUALLY changes the displayed screen bank (bit 3 selects
+	// bank 7 at $4000, else bank 5). It fires synchronously from
+	// PageMemory with the applied result, so dropped-by-lock / frozen
+	// writes never misfire. The consumer timestamps: this is the hook
+	// that lets the ULA model the raster consequence of a mid-frame
+	// bank flip — real hardware fetches display bytes per scanline, so
+	// a flip while the beam is inside the display changes the screen
+	// below the beam and leaves the rows already emitted on the old
+	// bank (the loony v14.7 real-vs-emulator seam, 2026-10-31).
+	screenFlipObserver func(from, to int)
 }
 
 // PagingTracer is the callback signature for classic-paging port
@@ -350,6 +362,12 @@ type PagingTracer func(source string, val byte, applied, specialBefore, specialA
 // SetPagingTracer installs a per-write callback on the classic
 // paging ports. Pass nil to disable.
 func (m *Memory) SetPagingTracer(fn PagingTracer) { m.pagingTracer = fn }
+
+// SetScreenFlipObserver installs a callback that fires on every classic
+// $7FFD write that changes the DISPLAY bank (bit 3, bank 5<->7 at $4000).
+// Pass nil to disable. The ULA installs this to journal mid-frame bank
+// flips for raster-accurate render splits (see ula.ScreenFlipEvent).
+func (m *Memory) SetScreenFlipObserver(fn func(from, to int)) { m.screenFlipObserver = fn }
 
 // SetAltROMReg writes the NextReg $8C value and updates Alt-ROM
 // state. Called from the NextReg $8C OnWrite handler.
@@ -2128,10 +2146,14 @@ func (m *Memory) PageMemory(val byte) {
 	m.port7FFD = val
 
 	// Bit 3: Screen page (0 for page 5, 1 for page 7)
+	prevScreenPage := m.ScreenPage
 	if (val & 0x08) != 0 {
 		m.ScreenPage = 7
 	} else {
 		m.ScreenPage = 5
+	}
+	if m.screenFlipObserver != nil && m.ScreenPage != prevScreenPage {
+		m.screenFlipObserver(prevScreenPage, m.ScreenPage)
 	}
 
 	// Only modify memory mapping when NOT in special paging mode.

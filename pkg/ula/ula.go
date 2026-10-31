@@ -194,6 +194,26 @@ type ULA struct {
 	audioEvents      []audioEvent
 	frameStartTstate uint64
 
+	// Classic display-bank flip journal (loony real-vs-emulator fidelity,
+	// 2026-10-31). The real ULA fetches display bytes per scanline: a
+	// classic $7FFD bit-3 flip ({5<->7} at $4000) that lands while the
+	// beam is INSIDE the display shows the new bank only from that row
+	// down, and the rows already emitted stay on the old bank — the seam
+	// hardware shows and the frame-end snapshot used to hide. Each entry
+	// records the applied flip; Row is the raster row at write time
+	// (-1 = above display, 192 = below), computed from the journal's own
+	// anchor flipAnchorT (refreshed at every render, so it stays true on
+	// headless paths where frameStartTstate does not advance). Render()
+	// consumes the journal: no entries => byte-identical to the snapshot.
+	screenFlips []ScreenFlipEvent
+	// flipAnchorT is the absolute T-state at the last render end — one
+	// INT period ago it was that frame's start; loops aligned to the
+	// frame budget keep the error inside the ~few-T ack latency.
+	flipAnchorT uint64
+	// screenFlipObserverInstalled records that Memory's flip observer was
+	// wired to this ULA (diagnostic).
+	screenFlipObserverInstalled bool
+
 	// hasRendered records whether a frame has ever been composed, so
 	// LastFrame can compose one lazily instead of returning a blank image.
 	hasRendered bool
@@ -312,6 +332,64 @@ type ULA struct {
 	// SetPortTracer; nil at the zero value so the trace path is
 	// one nil-check per access when disabled.
 	portTracer PortTracer
+}
+
+// ScreenFlipEvent records one classic $7FFD display-bank flip (bank
+// 5<->7 at $4000) with the raster row it landed on: -1 above display
+// (top blank — no visible seam), 0..191 inside display (seam at that
+// row: rows above show From, that row and below show To), 192 below the
+// display (bottom blank — takes visible effect only next frame).
+type ScreenFlipEvent struct {
+	TStatesInFrame uint64
+	Row            int
+	From           int
+	To             int
+}
+
+// noteScreenFlip is installed as the Memory screen-flip observer. It
+// timestamps each applied classic display-bank flip against the journal
+// anchor so Render can split the picture where the hardware would.
+func (u *ULA) noteScreenFlip(from, to int) {
+	if u.mem == nil || u.mem.TStates == nil {
+		return
+	}
+	t := uint64(0)
+	if *u.mem.TStates >= u.flipAnchorT {
+		t = *u.mem.TStates - u.flipAnchorT
+	}
+	model := u.mem.GetCurrentModel()
+	line := uint64(TStatesPerLineFor(model))
+	start := uint64(roms.DisplayStartTState(model))
+	row := ScreenHeight // below the display until proven otherwise
+	if t < start {
+		row = -1
+	} else if line > 0 {
+		row = int((t - start) / line)
+		if row >= ScreenHeight {
+			row = ScreenHeight
+		}
+	}
+	u.screenFlips = append(u.screenFlips, ScreenFlipEvent{TStatesInFrame: t, Row: row, From: from, To: to})
+}
+
+// InstallScreenFlipJournal wires the Memory display-bank flip observer to
+// this ULA's journal. Called once per emulator build; idempotent.
+func (u *ULA) InstallScreenFlipJournal() {
+	if u.mem == nil || u.screenFlipObserverInstalled {
+		return
+	}
+	u.mem.SetScreenFlipObserver(u.noteScreenFlip)
+	u.screenFlipObserverInstalled = true
+}
+
+// ScreenFlipJournal returns the flip entries recorded since the last
+// render. It does NOT consume them — Render consumes at frame end; a rig
+// reading mid-frame sees the partial journal without disturbing the
+// model.
+func (u *ULA) ScreenFlipJournal() []ScreenFlipEvent {
+	out := make([]ScreenFlipEvent, len(u.screenFlips))
+	copy(out, u.screenFlips)
+	return out
 }
 
 // PortTracer is the callback signature for ULA port I/O tracing.
@@ -955,16 +1033,52 @@ func (u *ULA) render() *image.RGBA {
 
 	u.paintBorder(borderChanges, borderStart)
 
-	// Draw screen
-	screenMem := u.mem.GetPage(u.mem.ScreenPage)
+	// Draw screen. Raster-accurate bank fetch: consume this frame's
+	// flip journal. A flip in blank is already correct via the frame
+	// snapshot (the swapped bank is what the beam reads next frame). A
+	// flip inside the active display leaves rows the beam already drew
+	// on From and shows To from that row down — the seam real hardware
+	// paints (loony v14.7). With an empty journal — the common case on
+	// every machine — this collapses to the old snapshot path and the
+	// picture is byte-identical.
+	u.flipAnchorT = 0
+	if u.mem.TStates != nil {
+		u.flipAnchorT = *u.mem.TStates
+	}
+	initBank := u.mem.ScreenPage
+	var flipRow, flipTo []int
+	if len(u.screenFlips) > 0 {
+		for _, ev := range u.screenFlips {
+			if ev.Row >= 0 && ev.Row < ScreenHeight {
+				if len(flipRow) == 0 {
+					initBank = ev.From
+				}
+				flipRow = append(flipRow, ev.Row)
+				flipTo = append(flipTo, ev.To)
+			}
+		}
+		u.screenFlips = u.screenFlips[:0]
+	}
+	screenMem := u.mem.GetPage(initBank)
 	attrMem := screenMem[0x1800:]
+	fi := 0
 
 	// NR$26 / NR$27 ULA scroll. Both are zero on every classic model and at
 	// Next reset, in which case srcY == y and the column offset is 0, so this
 	// collapses to the unscrolled fetch. See ulascroll.go.
 	scrollChars, scrollPixels := ulaScrollColumn(u.ulaScrollX)
 
+	pageNow, attrNow := screenMem, attrMem
 	for y := 0; y < ScreenHeight; y++ {
+		if fi < len(flipRow) && flipRow[fi] <= y {
+			// Beam has reached/passed a mid-frame flip: below here the
+			// new bank is what the ULA fetches.
+			for fi < len(flipRow) && flipRow[fi] <= y {
+				fi++
+			}
+			pageNow = u.mem.GetPage(flipTo[fi-1])
+			attrNow = pageNow[0x1800:]
+		}
 		srcY := ulaScrollRow(y, u.ulaScrollY)
 		for x := 0; x < ScreenWidth/8; x++ {
 			// The pixel shift straddles two character cells, so fetch this
@@ -974,12 +1088,12 @@ func (u *ULA) render() *image.RGBA {
 			addr := screenAddrForRowCol(srcY, col)
 			attrAddr := ((srcY >> 3) * 32) + col
 
-			pixels := screenMem[addr]
+			pixels := pageNow[addr]
 			if scrollPixels != 0 {
-				next := screenMem[screenAddrForRowCol(srcY, (col+1)&31)]
+				next := pageNow[screenAddrForRowCol(srcY, (col+1)&31)]
 				pixels = pixels<<uint(scrollPixels) | next>>uint(8-scrollPixels)
 			}
-			attr := attrMem[attrAddr]
+			attr := attrNow[attrAddr]
 
 			inkIdx := attr & 0x07
 			paperIdx := (attr >> 3) & 0x07
@@ -2538,6 +2652,8 @@ func (u *ULA) Reset() {
 
 	// Reset beeper sample generation state.
 	u.audioEvents = u.audioEvents[:0]
+	u.screenFlips = u.screenFlips[:0]
+	u.flipAnchorT = 0
 	u.frameStartSpeakerState = false
 	if u.mem.TStates != nil {
 		u.frameStartTstate = *u.mem.TStates

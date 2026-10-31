@@ -977,6 +977,12 @@ func newEmulator(model roms.SpectrumModel) (*emulator, error) {
 	ula := ula.New(mem, kbd)
 	cpu := z80.New(mem, ula)
 	configureClassicIntTiming(cpu, model)
+	// Raster journal: classic $7FFD display-bank flips ({5<->7} at $4000)
+	// become visible at the raster row they landed on, exactly like the
+	// real ULA's per-line fetch (loony v14.7 real-vs-emulator seam,
+	// 2026-10-31). No-op on models whose paging never reaches PageMemory's
+	// bit-3 latch (48K, Next).
+	ula.InstallScreenFlipJournal()
 
 	// Classic-Spectrum SpecDrum/Covox DAC (both off until enabled from the
 	// Peripherals menu). Event-timed and mixed into the beeper by the ULA.
