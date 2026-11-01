@@ -87,13 +87,14 @@ func TestLoonySmokeProbe(t *testing.T) {
 			return
 		}
 		y := third*64 + crow*8 + prow
-		if y < 150 || y > 191 || col < 20 || col > 31 {
+		if y < 70 || y > 113 || col < 6 || col > 8 {
 			return
 		}
 		_ = bank
 		if n < 4000 && val != 0 && fr > 2 {
-			fmt.Printf("f=%d bank=%d y=%3d col=%d pc=$%04X val=$%02X curX=%d curY=%d si=%d t=%d swb=%d sht=%d\n",
-				fr, bank, y, col, emu.cpu.PC, val, emu.mem.Read(syms["curX"]), emu.mem.Read(syms["curY"]), emu.mem.Read(syms["si"]), emu.mem.Read(syms["t"]), emu.mem.Read(syms["swb"]), emu.mem.Read(syms["sht"]))
+			ret := uint16(emu.mem.Read(emu.cpu.SP)) | uint16(emu.mem.Read(emu.cpu.SP+1))<<8
+			fmt.Printf("f=%d bank=%d y=%3d col=%d pc=$%04X ret=$%04X val=$%02X curX=%d curY=%d si=%d t=%d swb=%d sht=%d\n",
+				fr, bank, y, col, emu.cpu.PC, ret, val, emu.mem.Read(syms["curX"]), emu.mem.Read(syms["curY"]), emu.mem.Read(syms["si"]), emu.mem.Read(syms["t"]), emu.mem.Read(syms["swb"]), emu.mem.Read(syms["sht"]))
 		}
 		n++
 	})
