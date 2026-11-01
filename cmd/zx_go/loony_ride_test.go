@@ -129,6 +129,7 @@ func TestLoonyRide(t *testing.T) {
 	os.RemoveAll("/tmp/loony_frames")
 	os.MkdirAll("/tmp/loony_frames", 0o755)
 	var prevBuf []byte
+	var prevT byte
 	streak, maxStreak := 0, 0
 	captured := 0
 	for fr := 0; fr < 400; fr++ {
@@ -206,7 +207,13 @@ func TestLoonyRide(t *testing.T) {
 					d++
 				}
 			}
-			if d == 0 {
+			// v14.12 LAW: static display is only a FAULT when the game
+			// clock is also frozen (t unchanged). Paint overrun (~100kT)
+			// legitimately repeats one bitmap across extra vsyncs; park
+			// samples alias the diff; ghost stamps used to fake movement
+			// here and mask real cadence (v14.12 post-mortem).
+			tNow := emu.mem.Read(tSym)
+			if d == 0 && tNow == prevT {
 				streak++
 				if streak > maxStreak {
 					maxStreak = streak
@@ -214,6 +221,7 @@ func TestLoonyRide(t *testing.T) {
 			} else {
 				streak = 0
 			}
+			prevT = tNow
 		}
 		prevBuf = buf
 		if fr < 48 {
