@@ -59,9 +59,11 @@ func TestXmasPlus2Run(t *testing.T) {
 	if is := os.Getenv("XMASISR"); is != "" {
 		var v int
 		fmt.Sscanf(is, "%x", &v)
-		// ISR must be the repdigit-pinned entry point
-		if emu.mem.Read(uint16(v)) != 0xF5 { // PUSH AF
-			t.Fatalf("ISR byte @%s=$%02X want $F5", is, emu.mem.Read(uint16(v)))
+		// ISR must be the repdigit-pinned entry point opening with the
+		// RED border telemetry OUT ($3E $02 $D3 $FE)
+		b0, b1, b2, b3 := emu.mem.Read(uint16(v)), emu.mem.Read(uint16(v)+1), emu.mem.Read(uint16(v)+2), emu.mem.Read(uint16(v)+3)
+		if b0 != 0x3E || b1 != 0x02 || b2 != 0xD3 || b3 != 0xFE {
+			t.Fatalf("ISR prologue @%s=$%02X%02X%02X%02X want $3E$02$D3$FE (RED telemetry)", is, b0, b1, b2, b3)
 		}
 	}
 	if emu.mem.Read(songp) != 'P' || emu.mem.Read(songp+1) != 'r' {
