@@ -155,7 +155,7 @@ func TestXmasPlus2Run(t *testing.T) {
 			spyKill = append(spyKill, fmt.Sprintf("f=%d livePC=$%04X wrote $%02X to $%04X (bin=$%02X) HL=$%04X IX=$%04X SP=$%04X",
 				frameNo, emu.cpu.PC, val, addr, bin[addr-0x8000], emu.cpu.HL(), emu.cpu.IX, emu.cpu.SP))
 		}
-		if os.Getenv("XMAPDBG") != "" && frameNo >= 100 && frameNo <= 140 && addr >= fldsSpy && addr < fldsSpy+48 && len(recWrites) < 140 {
+		if os.Getenv("XMAPDBG") != "" && frameNo >= 100 && frameNo <= 140 && addr >= fldsSpy && addr < fldsSpy+128 && len(recWrites) < 140 {
 			recWrites = append(recWrites, fmt.Sprintf("f=%d fcnt=%d pc=$%04X wrote $%02X->$%04X(rec%d.%d) IX=$%04X HL=$%04X",
 				frameNo, emu.mem.Read(fldsSpy+49), emu.cpu.PC, val, addr, (addr-fldsSpy)/4, (addr-fldsSpy)&3, emu.cpu.IX, emu.cpu.HL()))
 		}
@@ -211,7 +211,13 @@ func TestXmasPlus2Run(t *testing.T) {
 				hmap = uint16(a)
 			}
 			alive, minY, maxY := 0, 999, -1
-			for k := 0; k < 12; k++ {
+			nf := 32
+			if v := os.Getenv("XMASNF"); v != "" {
+				var a int
+				fmt.Sscanf(v, "%d", &a)
+				nf = a
+			}
+			for k := 0; k < nf; k++ {
 				y := emu.mem.Read(flds + uint16(k*4+1))
 				if y != 0xFF {
 					alive++
@@ -235,9 +241,9 @@ func TestXmasPlus2Run(t *testing.T) {
 					}
 				}
 			}
-			wind := emu.mem.Read(flds + 51) // flds(48)+fldc+fcnt+fprev+wind
+			wind := emu.mem.Read(flds + uint16(nf*4+3)) // globals follow flds(NF*4)
 			t.Logf("DBG f=%d alive=%d y∈[%d,%d] hmap nz=%d sum=%d max=%d wind=$%02X PC=$%04X fcnt=$%02X",
-				i, alive, minY, maxY, hnz, hsum, hmax, wind, emu.cpu.PC, emu.mem.Read(flds+49))
+				i, alive, minY, maxY, hnz, hsum, hmax, wind, emu.cpu.PC, emu.mem.Read(flds+uint16(nf*4+1)))
 		}
 		if escapeFrame >= 0 && i >= escapeFrame+2 {
 			break
