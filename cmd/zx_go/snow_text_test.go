@@ -58,11 +58,20 @@ func TestSnowTextBuild(t *testing.T) {
 	if code == nil {
 		t.Fatal("no CODE block")
 	}
-	if len(code) != 0x1800 {
-		t.Fatalf("block must span $8000..$97FF (6144 B): %d", len(code))
+	if len(code) != 0x1C80 {
+		t.Fatalf("block must span $8000..$9C7F (7296 B): %d", len(code))
 	}
 	if !strings.Contains(string(code), "In 1979,") {
 		t.Fatal("BUILDTEXT literal not inside code block — text-as-text lost")
+	}
+	// YROWTAB static golden (v5, 2026-11-17): last 384 B = $9B00..$9C7F,
+	// entry y*2 = [charRow<<5][$40|pixelRow|third<<3] — canonical ULA law.
+	tab := code[len(code)-384:]
+	for y := 0; y < 192; y++ {
+		lo, hi := tab[2*y], tab[2*y+1]
+		if wantL, wantH := byte(((y>>3)&7)<<5), byte(0x40|(y&7)|((y>>6)<<3)); lo != wantL || hi != wantH {
+			t.Fatalf("YROWTAB y=%d = (%02X,%02X), want (%02X,%02X)", y, lo, hi, wantL, wantH)
+		}
 	}
 
 	emu, err := newEmulator(roms.ModelPlus2)
