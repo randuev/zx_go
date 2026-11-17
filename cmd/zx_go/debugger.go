@@ -14,6 +14,7 @@ import (
 
 	"github.com/conorarmstrong/zx_go/pkg/debugger"
 	"github.com/conorarmstrong/zx_go/pkg/next/nextregs"
+	"github.com/conorarmstrong/zx_go/pkg/ula"
 	"github.com/conorarmstrong/zx_go/pkg/z80"
 )
 
@@ -378,6 +379,17 @@ type remoteDebugger struct {
 	// from the frame goroutine.
 	keyTaps []keyTap
 	tapMu   sync.Mutex
+
+	// kempTaps are frame-counted Kempston button releases armed by
+	// `kempston … tap [FRAMES]`, ticked by TapTick alongside keyTaps
+	// (guarded by the same tapMu).
+	kempTaps []kempTap
+}
+
+// kempTap is one pending Kempston bit release for `kempston … tap`.
+type kempTap struct {
+	mask   byte
+	frames int
 }
 
 // keyTap is one pending matrix-bit release for `key … tap [FRAMES]`.
@@ -398,10 +410,6 @@ func (d *remoteDebugger) TapTick() {
 		return
 	}
 	d.tapMu.Lock()
-	if len(d.keyTaps) == 0 {
-		d.tapMu.Unlock()
-		return
-	}
 	kept := d.keyTaps[:0]
 	for _, t := range d.keyTaps {
 		t.frames--
@@ -414,6 +422,18 @@ func (d *remoteDebugger) TapTick() {
 		}
 	}
 	d.keyTaps = kept
+	keptK := d.kempTaps[:0]
+	for _, t := range d.kempTaps {
+		t.frames--
+		if t.frames > 0 {
+			keptK = append(keptK, t)
+			continue
+		}
+		if d.emu != nil && d.emu.ula != nil {
+			d.emu.ula.SetKempstonButton(t.mask, false)
+		}
+	}
+	d.kempTaps = keptK
 	d.tapMu.Unlock()
 }
 
@@ -1239,6 +1259,8 @@ func (d *remoteDebugger) handleCommand(line string) string {
 		return "OK NMI armed (fires at next instruction boundary)"
 	case "key":
 		return d.cmdKey(args)
+	case "kempston":
+		return d.cmdKempston(args)
 	case "sym":
 		return d.cmdSym(args)
 	case "reload-syms":
@@ -1610,6 +1632,141 @@ func (d *remoteDebugger) cmdKey(args []string) string {
 			return fmt.Sprintf("OK key tap %s %df held (CPU paused — release lands when frames resume)", operand, frames)
 		}
 		return fmt.Sprintf("OK key tap %s %df", operand, frames)
+	}
+	return "ERR " + usage
+}
+
+// cmdKempston implements `kempston` — remote injection of Kempston
+// joystick/mouse events into the ULA's port $1F state, the same bits
+// the GUI mouse drives via dispatchJoystick:
+//
+//	kempston                       (query: enabled flag + button bits)
+//	kempston BTN[+BTN] [down|up|tap] [FRAMES]
+//	kempston $MM          [down|up|tap] [FRAMES]   (raw bits $01..$1F)
+//	kempston release             (all bits cleared, taps dropped)
+//
+// BTN names: right left down up fire (bits 0..4, Fuse ordering).
+// Any injection implicitly enables the port ($1F decodes only when
+// KempstonEnabled — the GUI does this via --joystick kempston; ZRCP
+// enables on first press so headless rigs need no flag). `tap` arms
+// a release on the machine's frame clock via TapTick, exactly like
+// `key … tap`, so hold-length is guest-visible at any emulation speed.
+func (d *remoteDebugger) cmdKempston(args []string) string {
+	usage := "usage: kempston [BTN[+BTN]|$MM [down|up|tap] [FRAMES]] | kempston release  (BTN: right left down up fire)"
+	if d.emu == nil || d.emu.ula == nil {
+		return "ERR kempston: no ULA on this emulator"
+	}
+	u := d.emu.ula
+	set := func(mask byte, pressed bool) {
+		u.KempstonEnabled = true
+		u.SetKempstonButton(mask, pressed)
+	}
+	report := func() string {
+		var b []string
+		if u.KempstonState&ula.KempstonRight != 0 {
+			b = append(b, "right")
+		}
+		if u.KempstonState&ula.KempstonLeft != 0 {
+			b = append(b, "left")
+		}
+		if u.KempstonState&ula.KempstonDown != 0 {
+			b = append(b, "down")
+		}
+		if u.KempstonState&ula.KempstonUp != 0 {
+			b = append(b, "up")
+		}
+		if u.KempstonState&ula.KempstonFire != 0 {
+			b = append(b, "fire")
+		}
+		return fmt.Sprintf("OK kempston enabled=%v state=$%02X (%s)", u.KempstonEnabled, u.KempstonState, strings.Join(b, "+"))
+	}
+	if len(args) == 0 {
+		return report()
+	}
+	if strings.EqualFold(args[0], "release") {
+		u.SetKempstonButton(0x1F, false)
+		d.tapMu.Lock()
+		d.kempTaps = d.kempTaps[:0]
+		d.tapMu.Unlock()
+		return "OK kempston released"
+	}
+	var mask byte
+	if strings.HasPrefix(strings.ToLower(args[0]), "$") || strings.HasPrefix(strings.ToLower(args[0]), "0x") {
+		m, e := parseHex8(args[0])
+		if e != nil || m == 0 || m > 0x1F {
+			return "ERR kempston: MASK must be $01..$1F"
+		}
+		mask = m
+	} else {
+		names := map[string]byte{
+			"right": ula.KempstonRight, "left": ula.KempstonLeft,
+			"down": ula.KempstonDown, "up": ula.KempstonUp,
+			"fire": ula.KempstonFire,
+		}
+		for _, n := range strings.Split(strings.ToLower(args[0]), "+") {
+			m, ok := names[strings.TrimSpace(n)]
+			if !ok {
+				return "ERR kempston: unknown button " + n + " (right left down up fire, or $MM)"
+			}
+			mask |= m
+		}
+	}
+	action := "tap"
+	rest := args[1:]
+	if len(rest) > 0 {
+		switch strings.ToLower(rest[0]) {
+		case "down", "up", "tap":
+			action = strings.ToLower(rest[0])
+			rest = rest[1:]
+		}
+	}
+	frames := 30
+	if len(rest) > 0 {
+		n, e := strconv.Atoi(rest[0])
+		if e != nil || n < 1 || n > 3000 {
+			return "ERR kempston: FRAMES must be 1..3000"
+		}
+		frames = n
+		rest = rest[1:]
+	}
+	if len(rest) > 0 {
+		return "ERR " + usage
+	}
+	switch action {
+	case "down":
+		set(mask, true)
+		return fmt.Sprintf("OK kempston down $%02X", mask)
+	case "up":
+		u.SetKempstonButton(mask, false)
+		d.tapMu.Lock()
+		kept := d.kempTaps[:0]
+		for _, t := range d.kempTaps {
+			if t.mask&mask == 0 {
+				kept = append(kept, t)
+			}
+		}
+		d.kempTaps = kept
+		d.tapMu.Unlock()
+		return fmt.Sprintf("OK kempston up $%02X", mask)
+	case "tap":
+		set(mask, true)
+		d.tapMu.Lock()
+		rearmed := false
+		for i := range d.kempTaps {
+			if d.kempTaps[i].mask == mask {
+				d.kempTaps[i].frames = frames
+				rearmed = true
+				break
+			}
+		}
+		if !rearmed {
+			d.kempTaps = append(d.kempTaps, kempTap{mask: mask, frames: frames})
+		}
+		d.tapMu.Unlock()
+		if d.paused.Load() {
+			return fmt.Sprintf("OK kempston tap $%02X %df held (CPU paused — release lands when frames resume)", mask, frames)
+		}
+		return fmt.Sprintf("OK kempston tap $%02X %df", mask, frames)
 	}
 	return "ERR " + usage
 }
