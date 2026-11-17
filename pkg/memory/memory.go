@@ -113,8 +113,14 @@ type Memory struct {
 	// is in readValue.
 	betaEnabled   bool
 	betaActive    bool
+	betaSticky    bool
 	betaBasicPage int
 	betaROM       [PageSize]byte
+	// Sticky mode keeps $0000-$3FFF write-protected ROM for BOTH fetches and
+	// reads — the real romcs window is read-only, and a write-through RAM
+	// overlay here let the TR-DOS partner overwrite its own boot opcodes
+	// (observed 2026-11-17: LD (HL),$02 imm byte read back $2C after the
+	// partner's first stores, self-corrupting every boot cycle).
 
 	// RAMContentionDisabled, when set, overrides ContentionEnabled
 	// and suppresses the per-T-state contention pattern on RAM
@@ -1278,6 +1284,36 @@ func (m *Memory) SetBetaActive(active bool) {
 	}
 }
 
+// SetBetaSticky pins the Beta paging so the TR-DOS ROM survives fetches at
+// $4000+ instead of paging out (see BetaPreFetch). Used by the Pentagon
+// disk-first power-on handoff, which stands in for the SYS partner page that
+// community Pentagon ROM sets lack. Clearing stickiness returns the state
+// machine to the transparent $3Dxx-in / $4000-out law.
+//
+// While sticky the ROM owns the $0000-$3FFF read window permanently, including
+// the IM1 vector — some TR-DOS blobs leave $0038 as RST $38, valid only when
+// DOS pages out between interrupts, and that recurses forever under a pin.
+// Sticky mode therefore patches the interrupt vectors in the ROM copy to the
+// minimal EI/RET the real partner page provided.
+func (m *Memory) SetBetaSticky(sticky bool) {
+	if !m.betaEnabled {
+		return
+	}
+	m.betaSticky = sticky
+	if sticky {
+		// Defensive vector patch — trdos.rom already ships EI/RET at $38,
+		// but blobs that left RST $38 there would recurse under the pin.
+		m.betaROM[0x38] = 0xFB // EI
+		m.betaROM[0x39] = 0xC9 // RET
+		m.betaActive = true
+	} else {
+		m.betaActive = false
+	}
+}
+
+// IsBetaSticky reports whether the Beta paging is pinned.
+func (m *Memory) IsBetaSticky() bool { return m.betaSticky }
+
 // OpusOverlay is the Opus Discovery interface as the memory system sees it:
 // an overlay that can claim any access in $0000-$3FFF, driven by an M1
 // address trap. It is satisfied by *opus.Interface.
@@ -1300,18 +1336,43 @@ func (m *Memory) SetOpus(o OpusOverlay) { m.opus = o }
 // fetched at $3Dxx already comes from the TR-DOS ROM. It pages the TR-DOS ROM
 // in on a fetch in the $3D00-$3DFF entry vector (while the 48 BASIC ROM is
 // selected) and pages it out on a fetch at $4000+.
+//
+// On the Pentagon the SYS menu dispatches by flipping $7FFD bit 4 into a
+// partner SYS half whose TR-DOS launcher lives there; community Pentagon ROM
+// pairs ship a stock ©1982 48 BASIC in that half, so every menu dispatch —
+// including digit 6 "TR-DOS" — lands in unrelated 48 ROM code and the Beta
+// never pages in. SetBetaSticky emulates what the missing partner did: the
+// TR-DOS ROM stays mapped through RAM-hook fetches at $4000+ and re-arms on
+// any $3Dxx fetch, so a disk-first boot reaches the TR-DOS banner and the
+// A> prompt. Sticky mode is set only where the platform hands control to
+// TR-DOS deliberately (Pentagon power-on with a disk mounted); elsewhere the
+// paging stays transparent to the ROM.
 func (m *Memory) BetaPreFetch(pc uint16) {
 	if !m.betaEnabled {
 		return
 	}
 	switch {
 	case pc >= 0x3D00 && pc <= 0x3DFF:
-		if m.betaActive || m.memoryPageReadMap[0] == m.betaBasicPage {
+		if m.betaActive || m.betaSticky || m.memoryPageReadMap[0] == m.betaBasicPage {
 			m.betaActive = true
 		}
 	case pc >= 0x4000:
-		m.betaActive = false
+		if !m.betaSticky {
+			m.betaActive = false
+		}
 	}
+}
+
+// FetchByte reads an opcode stream byte (M1 fetch cycle). Sticky Beta differs
+// from transparent paging here: the real Beta interface pages on instruction
+// fetches only, so even in sticky mode every code byte below $4000 comes from
+// the TR-DOS ROM while the plain Read path keeps RAM visible underneath.
+// All other models and modes behave exactly like Read.
+func (m *Memory) FetchByte(addr uint16) byte {
+	if m.betaActive && addr < 0x4000 {
+		return m.betaROM[addr]
+	}
+	return m.readValue(addr)
 }
 
 // GetCurrentModel returns the current Spectrum model
@@ -1576,7 +1637,18 @@ func (m *Memory) readValue(addr uint16) byte {
 
 	// Beta Disk TR-DOS ROM override: while the Beta ROM is paged in it replaces
 	// the system ROM across $0000-$3FFF (classic models only — the Next never
-	// enables Beta and returns above).
+	// enables Beta and returns above). Transparent paging (the $3Dxx trap) keeps
+	// this a straight ROM shadow. Sticky mode reads the ROM as well: on real
+	// Pentagon hardware romcs makes the whole $0000-$3FFF window read-only ROM
+	// (Fuse: romcs_full covers $0000-$3FFF only — the TR-DOS workspace and
+	// stack live at $4000+, never below), and every CPU fetch — including
+	// immediate operands — resolves through this Read path because the core's
+	// opcodeFetch pin is only wired by callers that opt in. Routing sticky
+	// reads to the write-through betaRAM copy let the partner's own stores
+	// mutate its boot opcodes in place: within one boot cycle the operand
+	// byte of LD (HL),$02 at $002C read back as $2C, the stage-1 memset
+	// filled RAM with the corruption, and the partner rebooted forever before
+	// issuing its first FDC command. Sticky must be write-protected ROM.
 	if m.betaActive && addr < 0x4000 {
 		return m.betaROM[addr]
 	}
@@ -1754,6 +1826,16 @@ func (m *Memory) Write(addr uint16, val byte) {
 			}
 			return
 		}
+	}
+
+	// Sticky Beta (Pentagon disk-first): romcs makes $0000-$3FFF read-only
+	// ROM on real hardware, so writes there are ignored — exactly what the
+	// normal write-map already does via the -1 slot below. They must NOT be
+	// captured into a write-through RAM: the partner's stores (stage-1
+	// memset, workspace spills) landing under the pinned ROM would rewrite
+	// its own boot code, since sticky Reads now return the ROM (see above).
+	if m.betaSticky && addr < 0x4000 {
+		return
 	}
 
 	pageIndex := m.memoryPageWriteMap[addr>>14]

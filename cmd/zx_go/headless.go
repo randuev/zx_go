@@ -59,11 +59,28 @@ func runHeadless(f *cliFlags) {
 		// Tape Loader and there is no key path from it to disk boot, so
 		// hand control to the TR-DOS ROM the same way hardware does.
 		if model == roms.ModelPentagon {
-			emu.mem.SetBetaActive(true)
-			emu.cpu.SP = 0x05E0
+			// Let the Pentagon boot its own SYS for 300 frames (this lays
+			// out the workspace/stack at $5Cxx-$FFFF exactly like hardware),
+			// then reset to a clean post-boot state and PC=0 with the Beta
+			// enabled. Paging follows the fork's native trap law (BetaPreFetch:
+			// TR-DOS pages in on $3Dxx fetches, pages out at $4000+): the
+			// BASIC SYS runs undisturbed at $0000, its TR-DOS launcher traps
+			// through the SAME-lineage trdos.rom, and its WD1793 accesses hit
+			// the fork's own Beta registers ($1F/$3F/$5F/$7F/$FF). Sticky
+			// pinning was tried and is wrong here: it permanently rewrites
+			// reads below $4000, so the partner runs a generic boot whose
+			// stage-1 walk/poll paths belong to another ROM lineage — it
+			// never issues a single FDC command (port-trace proof: only the
+			// boot border OUT, PC stuck in the stage-1 walk, forever).
+			emu.paused.Store(false)
+			for i := 0; i < 300; i++ {
+				runOneFrameHeadless(emu, model)
+			}
+			emu.cpu.Reset()
 			emu.cpu.PC = 0x0000
 			emu.cpu.IFF1, emu.cpu.IFF2 = false, false
-			slog.Info("headless: TR-DOS disk present — entering TR-DOS ROM at power-on")
+			slog.Info("headless: TR-DOS disk present — native SYS boot, then TR-DOS trap paging at PC=0",
+				"sp", fmt.Sprintf("%04X", emu.cpu.SP))
 		}
 	}
 	if f.tape != "" {
