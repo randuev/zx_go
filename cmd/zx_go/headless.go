@@ -59,27 +59,49 @@ func runHeadless(f *cliFlags) {
 		// Tape Loader and there is no key path from it to disk boot, so
 		// hand control to the TR-DOS ROM the same way hardware does.
 		if model == roms.ModelPentagon {
-			// Let the Pentagon boot its own SYS for 300 frames (this lays
-			// out the workspace/stack at $5Cxx-$FFFF exactly like hardware),
-			// then reset to a clean post-boot state and PC=0 with the Beta
-			// enabled. Paging follows the fork's native trap law (BetaPreFetch:
-			// TR-DOS pages in on $3Dxx fetches, pages out at $4000+): the
-			// BASIC SYS runs undisturbed at $0000, its TR-DOS launcher traps
-			// through the SAME-lineage trdos.rom, and its WD1793 accesses hit
-			// the fork's own Beta registers ($1F/$3F/$5F/$7F/$FF). Sticky
-			// pinning was tried and is wrong here: it permanently rewrites
-			// reads below $4000, so the partner runs a generic boot whose
-			// stage-1 walk/poll paths belong to another ROM lineage — it
-			// never issues a single FDC command (port-trace proof: only the
-			// boot border OUT, PC stuck in the stage-1 walk, forever).
-			emu.paused.Store(false)
-			for i := 0; i < 300; i++ {
-				runOneFrameHeadless(emu, model)
+			// Fuse's ui_drive_autoload (beta.c:390-404): machine_reset,
+			// PC=0, beta_page() — the SYS never runs a single frame. Booting
+			// SYS first (tried earlier) pollutes RAM with the BASIC canvas
+			// and the $5CB6 marker, and the partner's warm-boot RAM scan
+			// then false-hits on that garbage: it jumps into RAM ($9956
+			// observed), clobbers its own marker, and walks forever without
+			// a single FDC command. So hand over on pristine machine RAM:
+			// STICKY-pin the partner over $0000-$3FFF (memory_map_romcs_full),
+			// reset, PC=0. Sticky is faithful now that the partner is the
+			// genuine Pentagon half (Unreal Speccy TR-DOS 5.05D, base 5.04T):
+			// reads below $4000 pin to the ROM, writes vanish (Fuse maps the
+			// romcs pages to ROM for write too — workspace/stack live at
+			// $4000+ by design), INT stays the patched EI/RET.
+			// Power-up RAM pattern, Fuse/libspectrum's ram_init_fast:
+			// alternating 0xFF00FF00 / 0x00FF00FF doublewords. The fork
+			// allocates RAM zeroed, and the TR-DOS partner reads the
+			// power-up pattern directly as data (warm-boot / workspace
+			// detection): against all-zero RAM its stage-1 scan false-hits
+			// and the boot walks off into RAM without a single FDC
+			// command (deterministic: DE=$3DF6 HL=$00F6 BC=$1F8B every
+			// run). Lay the pattern down before the partner starts.
+			for p := 0; p < 16; p++ {
+				pg := emu.mem.RAM8KPage(p)
+				if pg == nil {
+					continue
+				}
+				for i := 0; i < len(pg); i += 4 {
+					v := uint32(0xFF00FF00)
+					if (i>>2)&1 == 1 {
+						v = 0x00FF00FF
+					}
+					pg[i] = byte(v)
+					pg[i+1] = byte(v >> 8)
+					pg[i+2] = byte(v >> 16)
+					pg[i+3] = byte(v >> 24)
+				}
 			}
+			emu.mem.SetBetaSticky(true)
 			emu.cpu.Reset()
 			emu.cpu.PC = 0x0000
 			emu.cpu.IFF1, emu.cpu.IFF2 = false, false
-			slog.Info("headless: TR-DOS disk present — native SYS boot, then TR-DOS trap paging at PC=0",
+			emu.paused.Store(false)
+			slog.Info("headless: TR-DOS disk present — Fuse-autoload: patterned RAM, sticky partner, reset, PC=0",
 				"sp", fmt.Sprintf("%04X", emu.cpu.SP))
 		}
 	}
