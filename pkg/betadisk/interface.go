@@ -21,6 +21,12 @@ func NewInterface() *Interface {
 	return &Interface{FDC: NewFDC()}
 }
 
+// DiskPresent reports whether the selected drive holds a disk. The ULA uses
+// it to decide whether to answer the Beta registers while a non-TR-DOS ROM
+// pages $0000 — real fitted hardware answers the moment a disk is mounted,
+// which is how the Pentagon boot menu detects the disk before paging TR-DOS.
+func (it *Interface) DiskPresent() bool { return it.FDC.DiskPresent() }
+
 // Handles reports whether the given I/O port is one of the Beta registers.
 func (it *Interface) Handles(port uint16) bool {
 	switch byte(port & 0xFF) {

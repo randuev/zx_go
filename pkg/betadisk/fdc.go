@@ -102,6 +102,9 @@ func (f *FDC) Drq() bool { return f.statusReg&statusDRQ != 0 && !f.cmdType1 }
 
 func (f *FDC) curDisk() *Image { return f.disks[f.drive] }
 
+// DiskPresent reports whether the currently-selected drive holds a disk.
+func (f *FDC) DiskPresent() bool { return f.curDisk() != nil }
+
 // ReadTrackReg / WriteTrackReg / ReadSectorReg / WriteSectorReg expose the
 // track and sector registers (Beta ports $3F and $5F).
 func (f *FDC) ReadTrackReg() byte    { return f.trackReg }

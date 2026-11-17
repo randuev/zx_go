@@ -561,13 +561,16 @@ type SpeccyDAC interface {
 }
 
 // BetaDisk is the contract for the Beta Disk / TR-DOS interface.
-// pkg/betadisk.Interface satisfies it. The ULA only routes I/O to it while the
-// TR-DOS ROM is paged in (Memory.IsBetaActive) — so the Beta's $1F/$FF decode
-// doesn't shadow the Kempston joystick / floating bus during ordinary games.
+// pkg/betadisk.Interface satisfies it. The ULA routes I/O to it while the
+// TR-DOS ROM is paged in (Memory.IsBetaActive) and — matching fitted real
+// hardware — whenever a disk is mounted (DiskPresent), so the Pentagon boot
+// menu's disk-presence scan is answered. With no disk mounted it stays
+// silent and never shadows the Kempston joystick / floating bus.
 type BetaDisk interface {
 	Handles(port uint16) bool
 	ReadPort(port uint16) byte
 	WritePort(port uint16, val byte)
+	DiskPresent() bool
 }
 
 // NextDivMMC is the contract for the divMMC control port (0xE3 on
@@ -720,9 +723,21 @@ func (u *ULA) SetSpeccyDAC(d SpeccyDAC) { u.speccyDAC = d }
 func (u *ULA) SetBetaDisk(d BetaDisk) { u.beta = d }
 
 // betaClaims reports whether the Beta interface should handle this port now:
-// it must be wired, the TR-DOS ROM paged in, and the port one of its registers.
+// it must be wired and the port one of its registers. While the TR-DOS ROM
+// is paged in it answers unconditionally. While a *different* ROM pages
+// $0000 (the Pentagon boot menu, the 128 editor) it answers only if a disk
+// is mounted: the real Beta/+D hardware always drives its registers once
+// fitted, and the Pentagon boot-menu stage scans $1F/$FF through its
+// disk-presence gate before paging any ROM — answering only "after paging"
+// deadlocks that gate forever (observed: menu spins at pentagon-0.rom
+// $3685, IN $FF floats, ENTER falls through to the Tape Loader). With no
+// disk mounted the interface stays silent, so Kempston $1F / floating-bus
+// behaviour is bit-for-bit unchanged for tape games.
 func (u *ULA) betaClaims(addr uint16) bool {
-	return u.beta != nil && u.mem != nil && u.mem.IsBetaActive() && u.beta.Handles(addr)
+	if u.beta == nil || u.mem == nil || !u.beta.Handles(addr) {
+		return false
+	}
+	return u.mem.IsBetaActive() || u.beta.DiskPresent()
 }
 
 // SetNextDivMMC installs the divMMC pager's port-write hook so

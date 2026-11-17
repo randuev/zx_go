@@ -52,6 +52,19 @@ func runHeadless(f *cliFlags) {
 			os.Exit(1)
 		}
 		slog.Info("headless: mounted TR-DOS disk in drive A", "path", f.trdPath)
+		// A real Pentagon with a disk in drive A never shows the tape-first
+		// boot menu — the Beta interface is live at power-on and TR-DOS
+		// boots straight away (its own banner, then AUTOBOOT if flagged).
+		// The fork's boot chain otherwise parks the Pentagon menu in the
+		// Tape Loader and there is no key path from it to disk boot, so
+		// hand control to the TR-DOS ROM the same way hardware does.
+		if model == roms.ModelPentagon {
+			emu.mem.SetBetaActive(true)
+			emu.cpu.SP = 0x05E0
+			emu.cpu.PC = 0x0000
+			emu.cpu.IFF1, emu.cpu.IFF2 = false, false
+			slog.Info("headless: TR-DOS disk present — entering TR-DOS ROM at power-on")
+		}
 	}
 	if f.tape != "" {
 		if err := loadTapeFile(emu, f.tape); err != nil {
