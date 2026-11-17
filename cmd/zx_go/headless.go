@@ -59,27 +59,28 @@ func runHeadless(f *cliFlags) {
 		// Tape Loader and there is no key path from it to disk boot, so
 		// hand control to the TR-DOS ROM the same way hardware does.
 		if model == roms.ModelPentagon {
-			// Fuse's ui_drive_autoload (beta.c:390-404): machine_reset,
-			// PC=0, beta_page() — the SYS never runs a single frame. Booting
-			// SYS first (tried earlier) pollutes RAM with the BASIC canvas
-			// and the $5CB6 marker, and the partner's warm-boot RAM scan
-			// then false-hits on that garbage: it jumps into RAM ($9956
-			// observed), clobbers its own marker, and walks forever without
-			// a single FDC command. So hand over on pristine machine RAM:
-			// STICKY-pin the partner over $0000-$3FFF (memory_map_romcs_full),
-			// reset, PC=0. Sticky is faithful now that the partner is the
-			// genuine Pentagon half (Unreal Speccy TR-DOS 5.05D, base 5.04T):
-			// reads below $4000 pin to the ROM, writes vanish (Fuse maps the
-			// romcs pages to ROM for write too — workspace/stack live at
-			// $4000+ by design), INT stays the patched EI/RET.
+			// Fuse's pentagon_reset (pentagon.c:127-165) loads trdos.rom
+			// into the Beta romcs window and sets beta_builtin = 1;
+			// beta_active = 1 — a Pentagon's TR-DOS is resident from the
+			// reset instant, the SYS never runs a frame, and the page is
+			// state that persists until the next reset (z80_ops.c:171-178
+			// never unpages a 128-based machine). That reset-residency is
+			// exactly what this handoff installs: pattern RAM, resident
+			// page, reset, PC=0. No fetch-gating, no patched vectors —
+			// stock trdos.rom's own vectors, reads pinned to ROM below
+			// $4000, writes dropped like Fuse's memory_map_romcs_full.
+			// Booting SYS first (tried earlier) pollutes RAM with the
+			// BASIC canvas and the $5CB6 marker, and TR-DOS warm-boot scan
+			// false-hits on that garbage and walks forever without a
+			// single FDC command.
 			// Power-up RAM pattern, Fuse/libspectrum's ram_init_fast:
 			// alternating 0xFF00FF00 / 0x00FF00FF doublewords. The fork
-			// allocates RAM zeroed, and the TR-DOS partner reads the
-			// power-up pattern directly as data (warm-boot / workspace
-			// detection): against all-zero RAM its stage-1 scan false-hits
-			// and the boot walks off into RAM without a single FDC
-			// command (deterministic: DE=$3DF6 HL=$00F6 BC=$1F8B every
-			// run). Lay the pattern down before the partner starts.
+			// allocates RAM zeroed, and TR-DOS reads the power-up pattern
+			// directly as data (warm-boot / workspace detection): against
+			// all-zero RAM its stage-1 scan false-hits and the boot walks
+			// off into RAM without a single FDC command (deterministic:
+			// DE=$3DF6 HL=$00F6 BC=$1F8B every run). Lay the pattern down
+			// before the DOS starts.
 			for p := 0; p < 16; p++ {
 				pg := emu.mem.RAM8KPage(p)
 				if pg == nil {
@@ -96,12 +97,12 @@ func runHeadless(f *cliFlags) {
 					pg[i+3] = byte(v >> 24)
 				}
 			}
-			emu.mem.SetBetaSticky(true)
+			emu.mem.SetBetaResident(true)
 			emu.cpu.Reset()
 			emu.cpu.PC = 0x0000
 			emu.cpu.IFF1, emu.cpu.IFF2 = false, false
 			emu.paused.Store(false)
-			slog.Info("headless: TR-DOS disk present — Fuse-autoload: patterned RAM, sticky partner, reset, PC=0",
+			slog.Info("headless: TR-DOS disk present — Fuse Pentagon reset: patterned RAM, reset-resident DOS page, PC=0",
 				"sp", fmt.Sprintf("%04X", emu.cpu.SP))
 		}
 	}

@@ -113,14 +113,16 @@ type Memory struct {
 	// is in readValue.
 	betaEnabled   bool
 	betaActive    bool
-	betaSticky    bool
+	betaResident  bool
 	betaBasicPage int
 	betaROM       [PageSize]byte
-	// Sticky mode keeps $0000-$3FFF write-protected ROM for BOTH fetches and
-	// reads — the real romcs window is read-only, and a write-through RAM
-	// overlay here let the TR-DOS partner overwrite its own boot opcodes
-	// (observed 2026-11-17: LD (HL),$02 imm byte read back $2C after the
-	// partner's first stores, self-corrupting every boot cycle).
+	// Resident mode is Fuse's Pentagon romcs: beta_active is set at reset and
+	// the TR-DOS ROM owns $0000-$3FFF — read-only — until the next reset.
+	// It is never re-derived from PC fetches while running (z80_ops.c only
+	// pages the generic Beta out on 48-style machines at PC>=$4000; a
+	// 128-based Pentagon keeps the page). Writes there fall on ROM and are
+	// dropped; a write-through RAM overlay here once let the partner's own
+	// stores corrupt its boot opcodes (LD (HL),$02 read back $2C, 2026-11-17).
 
 	// RAMContentionDisabled, when set, overrides ContentionEnabled
 	// and suppresses the per-T-state contention pattern on RAM
@@ -1284,35 +1286,25 @@ func (m *Memory) SetBetaActive(active bool) {
 	}
 }
 
-// SetBetaSticky pins the Beta paging so the TR-DOS ROM survives fetches at
-// $4000+ instead of paging out (see BetaPreFetch). Used by the Pentagon
-// disk-first power-on handoff, which stands in for the SYS partner page that
-// community Pentagon ROM sets lack. Clearing stickiness returns the state
-// machine to the transparent $3Dxx-in / $4000-out law.
-//
-// While sticky the ROM owns the $0000-$3FFF read window permanently, including
-// the IM1 vector — some TR-DOS blobs leave $0038 as RST $38, valid only when
-// DOS pages out between interrupts, and that recurses forever under a pin.
-// Sticky mode therefore patches the interrupt vectors in the ROM copy to the
-// minimal EI/RET the real partner page provided.
-func (m *Memory) SetBetaSticky(sticky bool) {
+// SetBetaResident puts the Beta into Fuse's Pentagon reset state: the TR-DOS
+// ROM owns $0000-$3FFF read-only from this instant until the next reset —
+// exactly pentagon.c's `beta_builtin = 1; beta_active = 1;` with trdos.rom
+// loaded into the romcs window (pentagon.c:138,156-157). The page is state,
+// not a fetch side effect: Fuse's execution loop never pages a Pentagon's
+// Beta out again while running (z80_ops.c only unpages on 48-style machines
+// at PC>=$4000), so BetaPreFetch must not re-derive it. INT vectors are
+// fetched through the live map too — the DOS ROM's own $0038 entry,
+// untouched; the earlier sticky EI/RET vector patch overwrote it and is gone.
+func (m *Memory) SetBetaResident(resident bool) {
 	if !m.betaEnabled {
 		return
 	}
-	m.betaSticky = sticky
-	if sticky {
-		// Defensive vector patch — trdos.rom already ships EI/RET at $38,
-		// but blobs that left RST $38 there would recurse under the pin.
-		m.betaROM[0x38] = 0xFB // EI
-		m.betaROM[0x39] = 0xC9 // RET
-		m.betaActive = true
-	} else {
-		m.betaActive = false
-	}
+	m.betaResident = resident
+	m.betaActive = resident
 }
 
-// IsBetaSticky reports whether the Beta paging is pinned.
-func (m *Memory) IsBetaSticky() bool { return m.betaSticky }
+// IsBetaResident reports whether the Beta page is reset-resident.
+func (m *Memory) IsBetaResident() bool { return m.betaResident }
 
 // OpusOverlay is the Opus Discovery interface as the memory system sees it:
 // an overlay that can claim any access in $0000-$3FFF, driven by an M1
@@ -1334,39 +1326,39 @@ func (m *Memory) SetOpus(o OpusOverlay) { m.opus = o }
 // BetaPreFetch advances the Beta Disk auto-paging state machine for an
 // instruction fetch at pc. Call it from the CPU's pre-fetch hook so the byte
 // fetched at $3Dxx already comes from the TR-DOS ROM. It pages the TR-DOS ROM
-// in on a fetch in the $3D00-$3DFF entry vector (while the 48 BASIC ROM is
-// selected) and pages it out on a fetch at $4000+.
+// in on a fetch in the $3D00-$3DFF entry vector (Fuse's beta_pc_mask/value,
+// beta.c:208-209 — while the BASIC ROM owns the lower slot) and pages it out
+// again on a fetch at $4000+ ONLY on 48-style machines.
 //
-// On the Pentagon the SYS menu dispatches by flipping $7FFD bit 4 into a
-// partner SYS half whose TR-DOS launcher lives there; community Pentagon ROM
-// pairs ship a stock ©1982 48 BASIC in that half, so every menu dispatch —
-// including digit 6 "TR-DOS" — lands in unrelated 48 ROM code and the Beta
-// never pages in. SetBetaSticky emulates what the missing partner did: the
-// TR-DOS ROM stays mapped through RAM-hook fetches at $4000+ and re-arms on
-// any $3Dxx fetch, so a disk-first boot reaches the TR-DOS banner and the
-// A> prompt. Sticky mode is set only where the platform hands control to
-// TR-DOS deliberately (Pentagon power-on with a disk mounted); elsewhere the
-// paging stays transparent to the ROM.
+// That unpage gate is Fuse's NOT_128_TYPE_OR_IS_48_TYPE clause,
+// z80_ops.c:171-178: a 128-based machine (Pentagon, +2, +2A…) keeps the trap
+// paged in across RAM execution at $4000+ — the page is state that persists
+// until reset, not a per-fetch effect. The old fork un-paged at $4000+ on
+// every model and papered over the gap with a sticky pin; the model-aware
+// gate replaces both. betaResident (Fuse's Pentagon reset state) skips the
+// state machine entirely — the page is already set and never re-derived.
 func (m *Memory) BetaPreFetch(pc uint16) {
-	if !m.betaEnabled {
+	if !m.betaEnabled || m.betaResident {
 		return
 	}
 	switch {
 	case pc >= 0x3D00 && pc <= 0x3DFF:
-		if m.betaActive || m.betaSticky || m.memoryPageReadMap[0] == m.betaBasicPage {
+		if m.betaActive || m.memoryPageReadMap[0] == m.betaBasicPage {
 			m.betaActive = true
 		}
 	case pc >= 0x4000:
-		if !m.betaSticky {
+		// 48-style machines page the DOS back out; 128-class keeps it.
+		if m.currentModel == roms.Model48K {
 			m.betaActive = false
 		}
 	}
 }
 
-// FetchByte reads an opcode stream byte (M1 fetch cycle). Sticky Beta differs
-// from transparent paging here: the real Beta interface pages on instruction
-// fetches only, so even in sticky mode every code byte below $4000 comes from
-// the TR-DOS ROM while the plain Read path keeps RAM visible underneath.
+// FetchByte reads an opcode stream byte (M1 fetch cycle). While the Beta ROM
+// is paged over the lower slot — by trap or by Pentagon reset residency —
+// every code byte below $4000 comes from the TR-DOS ROM. Data reads see the
+// same ROM through the romcs window (see readValue), exactly like Fuse's
+// memory_map_romcs_full, which replaces the whole page for both maps.
 // All other models and modes behave exactly like Read.
 func (m *Memory) FetchByte(addr uint16) byte {
 	if m.betaActive && addr < 0x4000 {
@@ -1828,13 +1820,14 @@ func (m *Memory) Write(addr uint16, val byte) {
 		}
 	}
 
-	// Sticky Beta (Pentagon disk-first): romcs makes $0000-$3FFF read-only
-	// ROM on real hardware, so writes there are ignored — exactly what the
-	// normal write-map already does via the -1 slot below. They must NOT be
-	// captured into a write-through RAM: the partner's stores (stage-1
-	// memset, workspace spills) landing under the pinned ROM would rewrite
-	// its own boot code, since sticky Reads now return the ROM (see above).
-	if m.betaSticky && addr < 0x4000 {
+	// Romcs makes $0000-$3FFF read-only ROM while the Beta is paged over the
+	// lower slot — Fuse's memory_map_romcs_full maps the ROM page into the
+	// write map too, so partner stores there (stage-1 memset, workspace
+	// spills) fall nowhere. They must NOT be captured into a write-through
+	// RAM shadow: the partner's own boot code lives under the window and
+	// rewriting it self-corrupts every boot cycle (LD (HL),$02 read back
+	// $2C, observed 2026-11-17). Same rule for reset-resident pages.
+	if (m.betaActive || m.betaResident) && addr < 0x4000 {
 		return
 	}
 
