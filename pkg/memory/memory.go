@@ -116,6 +116,13 @@ type Memory struct {
 	betaResident  bool
 	betaBasicPage int
 	betaROM       [PageSize]byte
+	// betaLowRAM is the 16K SRAM that physically sits under the Pentagon's
+	// Beta romcs window. Reads below $4000 stay pinned to betaROM (the
+	// sticky-era corruption was read aliasing, fixed there); writes below
+	// $4000 land here so TR-DOS's $3FF0 stack and workspace spills survive
+	// the resident page (dropped writes there = dead stack = boot relay-spin,
+	// diagnosed 2026-11-18).
+	betaLowRAM []byte
 	// Resident mode is Fuse's Pentagon romcs: beta_active is set at reset and
 	// the TR-DOS ROM owns $0000-$3FFF — read-only — until the next reset.
 	// It is never re-derived from PC fetches while running (z80_ops.c only
@@ -1301,6 +1308,17 @@ func (m *Memory) SetBetaResident(resident bool) {
 	}
 	m.betaResident = resident
 	m.betaActive = resident
+	if resident {
+		// Power-up SRAM pattern under the window (libspectrum ram_init_fast).
+		m.betaLowRAM = make([]byte, 0x4000)
+		for i := range m.betaLowRAM {
+			if i&1 == 0 {
+				m.betaLowRAM[i] = 0xFF
+			} else {
+				m.betaLowRAM[i] = 0x00
+			}
+		}
+	}
 }
 
 // IsBetaResident reports whether the Beta page is reset-resident.
@@ -1820,14 +1838,30 @@ func (m *Memory) Write(addr uint16, val byte) {
 		}
 	}
 
-	// Romcs makes $0000-$3FFF read-only ROM while the Beta is paged over the
-	// lower slot — Fuse's memory_map_romcs_full maps the ROM page into the
-	// write map too, so partner stores there (stage-1 memset, workspace
-	// spills) fall nowhere. They must NOT be captured into a write-through
-	// RAM shadow: the partner's own boot code lives under the window and
-	// rewriting it self-corrupts every boot cycle (LD (HL),$02 read back
-	// $2C, observed 2026-11-17). Same rule for reset-resident pages.
+	// Romcs pins $0000-$3FFF *reads* to the TR-DOS ROM while the Beta is
+	// paged, but it does NOT quarantine writes: on a Pentagon the 48K SRAM
+	// sits physically under the ROMCS overlay, ROMCS gates only the ROM's
+	// output-enable, so every store below $4000 still lands in RAM. TR-DOS
+	// runs its stack at $3FF0 — dropping these writes left SP popping ROM
+	// bytes as return addresses and the boot relay-spun forever with zero
+	// FDC traffic (diagnosed 2026-11-18: SP=$3FEE, PC walking RST $38
+	// stubs at insns=74M). Stores go to the shadow SRAM; reads keep the
+	// ROM override in readValue/FetchByte, so the shadow can never
+	// self-corrupt the DOS code.
 	if (m.betaActive || m.betaResident) && addr < 0x4000 {
+		if m.betaLowRAM == nil {
+			m.betaLowRAM = make([]byte, 0x4000)
+		}
+		m.betaLowRAM[addr] = val
+		if m.TrackUninit {
+			m.markRAMWritten(-1, addr)
+		}
+		if m.ramWriteHook != nil {
+			m.ramWriteHook(-1, addr, val)
+		}
+		if m.allWriteHook != nil {
+			m.allWriteHook(addr, val)
+		}
 		return
 	}
 
