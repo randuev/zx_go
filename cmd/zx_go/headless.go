@@ -59,51 +59,11 @@ func runHeadless(f *cliFlags) {
 		// Tape Loader and there is no key path from it to disk boot, so
 		// hand control to the TR-DOS ROM the same way hardware does.
 		if model == roms.ModelPentagon {
-			// Fuse's pentagon_reset (pentagon.c:127-165) loads trdos.rom
-			// into the Beta romcs window and sets beta_builtin = 1;
-			// beta_active = 1 — a Pentagon's TR-DOS is resident from the
-			// reset instant, the SYS never runs a frame, and the page is
-			// state that persists until the next reset (z80_ops.c:171-178
-			// never unpages a 128-based machine). That reset-residency is
-			// exactly what this handoff installs: pattern RAM, resident
-			// page, reset, PC=0. No fetch-gating, no patched vectors —
-			// stock trdos.rom's own vectors, reads pinned to ROM below
-			// $4000, writes dropped like Fuse's memory_map_romcs_full.
-			// Booting SYS first (tried earlier) pollutes RAM with the
-			// BASIC canvas and the $5CB6 marker, and TR-DOS warm-boot scan
-			// false-hits on that garbage and walks forever without a
-			// single FDC command.
-			// Power-up RAM pattern, Fuse/libspectrum's ram_init_fast:
-			// alternating 0xFF00FF00 / 0x00FF00FF doublewords. The fork
-			// allocates RAM zeroed, and TR-DOS reads the power-up pattern
-			// directly as data (warm-boot / workspace detection): against
-			// all-zero RAM its stage-1 scan false-hits and the boot walks
-			// off into RAM without a single FDC command (deterministic:
-			// DE=$3DF6 HL=$00F6 BC=$1F8B every run). Lay the pattern down
-			// before the DOS starts.
-			for p := 0; p < 16; p++ {
-				pg := emu.mem.RAM8KPage(p)
-				if pg == nil {
-					continue
-				}
-				for i := 0; i < len(pg); i += 4 {
-					v := uint32(0xFF00FF00)
-					if (i>>2)&1 == 1 {
-						v = 0x00FF00FF
-					}
-					pg[i] = byte(v)
-					pg[i+1] = byte(v >> 8)
-					pg[i+2] = byte(v >> 16)
-					pg[i+3] = byte(v >> 24)
-				}
-			}
-			emu.mem.SetBetaResident(true)
-			emu.cpu.Reset()
+			emu.mem.SetBetaActive(true)
+			emu.cpu.SP = 0x05E0
 			emu.cpu.PC = 0x0000
 			emu.cpu.IFF1, emu.cpu.IFF2 = false, false
-			emu.paused.Store(false)
-			slog.Info("headless: TR-DOS disk present — Fuse Pentagon reset: patterned RAM, reset-resident DOS page, PC=0",
-				"sp", fmt.Sprintf("%04X", emu.cpu.SP))
+			slog.Info("headless: TR-DOS disk present — entering TR-DOS ROM at power-on")
 		}
 	}
 	if f.tape != "" {

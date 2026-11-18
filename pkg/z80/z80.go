@@ -202,11 +202,6 @@ type CPU struct {
 	mem Memory
 	ula ULA
 
-	// opcodeFetch, when non-nil, gives the fetch stream a different view
-	// from data reads (wired in New when the memory backend implements
-	// FetchByte — the sticky Beta ROM pin). nil means fetch == Read.
-	opcodeFetch opcodeFetcher
-
 	// contender, when non-nil, applies per-T-state ULA memory
 	// contention at each memory access. Wired in New when the memory
 	// backend implements ContendMemory (real Memory does; test mocks
@@ -387,20 +382,7 @@ func New(mem Memory, ula ULA) *CPU {
 	if pc, ok := mem.(portCycleContender); ok {
 		c.portContender = pc
 	}
-	if of, ok := mem.(opcodeFetcher); ok {
-		c.opcodeFetch = of
-	}
 	return c
-}
-
-// opcodeFetcher is the optional interface a memory backend implements to give
-// the M1 opcode-fetch stream a different view from data reads. The Beta Disk
-// interface pages the TR-DOS ROM in on instruction fetch; in sticky mode
-// (Pentagon disk-first) code fetches must come from the pinned ROM while data
-// and stack reads below $4000 see the RAM behind it. Backends without a
-// fetch/data split omit this and the CPU fetches through Memory.Read.
-type opcodeFetcher interface {
-	FetchByte(addr uint16) byte
 }
 
 // portCycleContender is the optional interface a memory backend implements to
@@ -3889,19 +3871,9 @@ func (c *CPU) executeFDCBInstruction(opcode byte, d int8) {
 	c.tstates += 23
 }
 
-// fetchPC reads a byte from the fetch stream at addr. When the memory backend
-// distinguishes fetch from data (sticky Beta), opcode bytes come from the
-// pinned ROM; otherwise it is a plain read.
-func (c *CPU) fetchPC(addr uint16) byte {
-	if c.opcodeFetch != nil {
-		return c.opcodeFetch.FetchByte(addr)
-	}
-	return c.mem.Read(addr)
-}
-
 // fetch reads the next byte at PC and increments R (opcode fetch only).
 func (c *CPU) fetch() byte {
-	val := c.fetchPC(c.PC)
+	val := c.mem.Read(c.PC)
 	c.PC++
 	c.R = (c.R & 0x80) | ((c.R + 1) & 0x7f)
 	c.instructionCount++
@@ -3918,7 +3890,7 @@ func (c *CPU) fetch() byte {
 
 // readOperand reads the next byte at PC without incrementing R (for immediate operands).
 func (c *CPU) readOperand() byte {
-	val := c.fetchPC(c.PC)
+	val := c.mem.Read(c.PC)
 	c.PC++
 	return val
 }
