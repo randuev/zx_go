@@ -38,7 +38,10 @@ func TestSnowPxUnit(t *testing.T) {
 	for i, v := range code {
 		emu.mem.Write(uint16(0x8000+i), v)
 	}
-	px := uint16(0x8393)
+	// Re-baselined 2026-11-19 to snow.sym of the current code.tap
+	// (md5 1ba5e818…, px: EQU 0x83AB). The old default $8393 predated
+	// the v5.1 music-fix rebuild and stepped into mid-px garbage.
+	px := uint16(0x83AB)
 	if os.Getenv("SNOWPX") != "" {
 		fmt.Sscanf(os.Getenv("SNOWPX"), "%x", &px)
 	}

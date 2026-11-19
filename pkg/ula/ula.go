@@ -737,6 +737,12 @@ func (u *ULA) betaClaims(addr uint16) bool {
 	if u.beta == nil || u.mem == nil || !u.beta.Handles(addr) {
 		return false
 	}
+	// Claims while the ROM is paged, OR whenever a disk is mounted: the
+	// Pentagon boot menu scans $1F/$FF for disk presence from unpaged code,
+	// and the partner's poll loop runs from RAM after the trap pages the
+	// TR-DOS ROM back out — both must reach the FDC, not the floating bus.
+	// Diskless AND unpaged stays silent so Kempston $1F falls through
+	// unchanged (fork law, documented in betadisk_test).
 	return u.mem.IsBetaActive() || u.beta.DiskPresent()
 }
 
@@ -1655,7 +1661,7 @@ func (u *ULA) readPortInternal(addr uint16) (byte, bool) {
 	// set) and Kempston (low byte bits 0-4 all high).
 	lowByte := byte(addr)
 	sinclairKbd := addr&0x01 == 0 ||
-		(lowByte&0x1F != 0x1F && addr&0xC000 == 0x0000)
+		(lowByte&0x1F != 0x1F && addr&0xC000 == 0xC000)
 	if sinclairKbd { // Port 0xFE + odd row strobes $FD/$FB/$F7/$EF
 		// Per ZX Spectrum ULA spec: bits 0-4 are the keyboard
 		// matrix half-row, bit 5 is reserved (reads 1), bit 6 is

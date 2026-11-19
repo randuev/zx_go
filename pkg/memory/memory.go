@@ -103,18 +103,32 @@ type Memory struct {
 	// Opus Discovery overlay, nil unless the interface is fitted.
 	opus OpusOverlay
 
-	// Beta Disk / TR-DOS ROM auto-paging. When betaEnabled, the Beta hardware
-	// swaps its TR-DOS ROM over $0000-$3FFF when the CPU fetches an instruction
-	// from the $3Dxx entry vector (while the 48 BASIC ROM is mapped) and swaps
-	// it back out when execution leaves the ROM window ($4000+). betaBasicPage
-	// is the read-map page value (16+romIndex) that denotes the 48 BASIC ROM on
-	// the current model, so the auto-page-in is gated to it (not the 128
-	// editor ROM). The state machine lives in BetaPreFetch; the read override
-	// is in readValue.
+	// Beta Disk / TR-DOS ROM auto-paging. Two regimes, per Fuse (z80/z80_ops.c:171-182):
+	//
+	//   - 48K-class host: the trap rules apply — a fetch in the entry window
+	//     ($3C00-$3DFF, Fuse's beta_pc_mask 0xfe00 / beta_pc_value 0x3c00)
+	//     pages the TR-DOS ROM in; a fetch at $4000+ pages it back out.
+	//   - Pentagon-128 (Fuse machines/pentagon.c): the Beta is a romcs
+	//     window over $0000-$3FFF, full 16K, READ+WRITE (memory_pages.c
+	//     maps romcs pages write-enabled). pentagon_reset sets
+	//     beta_active=1, so TR-DOS boots mapped over $0000 at power-on
+	//     (the Beta banner; TR-DOS's own command interpreter then runs
+	//     resident there). The trap rules are gated by
+	//     NOT_128_TYPE_OR_IS_48_TYPE == (ram.current_rom != 0) ==
+	//     ($7FFD bit4): while bit4=0 the trap is inert and the partner
+	//     stays mapped; a fetch at $4000+ pages it OUT (to the Pentagon
+	//     boot ROM halves); a fetch at $3Dxx pages it back IN.
+	//     betaBasicPage gates the 48-class trap-in to the 48 BASIC ROM
+	//     (read-map page 16+romIndex), not the editor ROM.
 	betaEnabled   bool
 	betaActive    bool
+	scratchPCFn func() uint16
 	betaBasicPage int
 	betaROM       [PageSize]byte
+	// betaROMBase keeps the pristine partner ROM so every Reset restores it —
+	// Fuse pentagon_reset reloads the partner with machine_load_rom_bank on
+	// each reset, undoing any scratch writes TR-DOS made into the window.
+	betaROMBase [PageSize]byte
 
 	// RAMContentionDisabled, when set, overrides ContentionEnabled
 	// and suppresses the per-T-state contention pattern on RAM
@@ -727,6 +741,23 @@ func (m *Memory) SetTStatePtr(p *uint64) {
 }
 
 // Contention delay pattern (repeats every 8 T-states in contended region)
+// scratchDbg gates logging of TR-DOS glue scratch-window writes
+// ($FF40-$FF5F) to stderr — mirror of the Fuse oracle's
+// ORACLE_SCRATCHDBG (memory_pages.c). Enable with ZX_SCRATCHDBG=1.
+// SetScratchPCFn installs a CPU PC getter so the env-gated scratch log can
+// attribute writes to the ROM instruction that issued them (Fuse-oracle parity).
+func (m *Memory) SetScratchPCFn(f func() uint16) { m.scratchPCFn = f }
+
+var scratchDbg = os.Getenv("ZX_SCRATCHDBG") != ""
+
+// trapDbg logs Beta trap flip-flop transitions (page/unpage decisions,
+// gate inputs) — SnowFall Pentagon hunt 2026-11-19.
+var trapDbg = os.Getenv("ZX_TRAPDBG") != ""
+
+// ptrDbg gates logging of TR-DOS workspace handler-pointer writes
+// ($5CF6-$5CFB) — enable with ZX_PTRDBG=1.
+var ptrDbg = os.Getenv("ZX_PTRDBG") != ""
+
 var contentionPattern = [8]uint64{6, 5, 4, 3, 2, 1, 0, 0}
 
 // plus3ContentionPattern is the +2A/+3 delay table. zxula.vhd:583 ORs a second
@@ -1248,8 +1279,13 @@ func (m *Memory) EnableBeta(rom []byte) {
 			m.betaROM[i] = 0
 		}
 	}
+	m.betaROMBase = m.betaROM
 	m.betaEnabled = true
-	m.betaActive = false
+	// Pentagon: Fuse pentagon_reset (pentagon.c:157) sets beta_active = 1
+	// directly at reset — the TR-DOS ROM boots mapped over $0000-$3FFF
+	// (the Beta banner) and pages out only later via the trap ($7FFD bit4
+	// set + a fetch at $4000+). Other models start unpaged.
+	m.betaActive = m.currentModel == roms.ModelPentagon
 	// The 48 BASIC ROM is ROM 0 on the 48K and the second editor/BASIC ROM
 	// (ROM 1 → read-map page 17) on the 128/+2/Pentagon.
 	switch m.currentModel {
@@ -1269,6 +1305,16 @@ func (m *Memory) DisableBeta() {
 // IsBetaActive reports whether the TR-DOS ROM is currently paged over the
 // system ROM.
 func (m *Memory) IsBetaActive() bool { return m.betaActive }
+
+// IsBetaEnabled reports whether a Beta interface is fitted (ROM mounted),
+// regardless of paging. The ports belong to the hardware, not the paging:
+// Fuse registers the Beta periph ports PERIPH_PRESENT_ALWAYS on Pentagon
+// (pentagon.c) and the unpaged partner stage scans/commands the WD1793
+// through them every day. The ULA gates its $1F/$3F/$5F/$7F/$FF decode on
+// this, NOT on IsBetaActive — gating on paging deadlocks any unpaged FDC
+// poll (IN $FF/IN $1F would float to Kempston junk the instant the trap
+// flipped the ROM out).
+func (m *Memory) IsBetaEnabled() bool { return m.betaEnabled }
 
 // SetBetaActive forces the Beta ROM paging state (used by save-state restore).
 // It is a no-op unless the Beta ROM has been enabled.
@@ -1297,20 +1343,72 @@ func (m *Memory) SetOpus(o OpusOverlay) { m.opus = o }
 
 // BetaPreFetch advances the Beta Disk auto-paging state machine for an
 // instruction fetch at pc. Call it from the CPU's pre-fetch hook so the byte
-// fetched at $3Dxx already comes from the TR-DOS ROM. It pages the TR-DOS ROM
-// in on a fetch in the $3D00-$3DFF entry vector (while the 48 BASIC ROM is
-// selected) and pages it out on a fetch at $4000+.
+// fetched in the entry window already comes from the TR-DOS ROM.
+//
+// Fuse z80/z80_ops.c:169-182 verbatim:
+//
+//	#define NOT_128_TYPE_OR_IS_48_TYPE ( !( machine_current->capabilities &
+//	            LIBSPECTRUM_MACHINE_CAPABILITY_128_MEMORY ) || \
+//	            machine_current->ram.current_rom )
+//
+//	if( beta_active ) {
+//	  if( NOT_128_TYPE_OR_IS_48_TYPE && PC >= 16384 ) beta_unpage();
+//	} else if( ( PC & beta_pc_mask ) == beta_pc_value &&
+//	           NOT_128_TYPE_OR_IS_48_TYPE ) beta_page();
+//
+// Pentagon is 128-memory-class, so the gate is ram.current_rom — the
+// latched bit4 of $7FFD (spec128_select_rom sets it on every memory_map,
+// spec128.c:139). Pentagon_reset leaves it 0 (trap inert), but Fuse's
+// ui_drive_autoload on a .trd mount writes last_byte |= 0x10 (beta.c:
+// 403-417), and from that moment the trap is live on Pentagon too: the
+// partner pages OUT at any fetch ≥$4000 and back IN at the $3Dxx page —
+// the oracle flips act 1↔0 millions of times per boot on exactly this.
+// The fork's mountTRD replicates that mount law; the fork's earlier
+// "Pentagon sticky from reset, trap inert forever" branch was a fabrication
+// and pinned TR-DOS over $0000 even while the partner ran at $80xx+.
+//
+// 48K-class hosts use the wider window (beta_reset: beta_pc_mask 0xfe00 /
+// beta_pc_value 0x3c00 → page IN on $3C00-$3DFF, OUT at $4000+); 128-class
+// machines gate on the latched ROM select (slot0 == betaBasicPage ≡
+// ram.current_rom != 0) with the page window 0xff00/0x3d00 → $3D00-$3DFF.
 func (m *Memory) BetaPreFetch(pc uint16) {
 	if !m.betaEnabled {
 		return
 	}
-	switch {
-	case pc >= 0x3D00 && pc <= 0x3DFF:
-		if m.betaActive || m.memoryPageReadMap[0] == m.betaBasicPage {
+	// Fuse z80_ops.c:183-190 VERBATIM. The gate is ram.current_rom != 0,
+	// which the fork represents as "the 48 BASIC/editor ROM is selected in
+	// the $0000 read-map slot" (memoryPageReadMap[0]==betaBasicPage).
+	// Pentagon is NOT exempt: pentagon_reset sets beta_active=1 (pentagon.c:
+	// 157, the ROM boots mapped IN), and snow_sys.trd's magic selects the
+	// 48 BASIC partner ROM (current_rom!=0), so the trap is live there —
+	// proven by the oracle's act=0 episodes once execution returns to
+	// BASIC/SYS at $4000+. The fork's "Pentagon → trap inert, sticky from
+	// reset" branch was a fabrication: it pinned reads to TR-DOS even while
+	// the partner ran at $80xx+ and prevented every trap-out, wedging the
+	// glue RET chain in an INT-storm retry loop ($1E36×thousands, IN $FF
+	// never fetched).
+	if m.betaActive {
+		if pc >= 0x4000 && m.memoryPageReadMap[0] == m.betaBasicPage {
+			m.betaActive = false // Fuse beta_unpage
+			if trapDbg {
+				fmt.Fprintf(os.Stderr, "TRAP-UNPAGE pc=%04X slot0=%d\n", pc, m.memoryPageReadMap[0])
+			}
+		}
+		return
+	}
+	if m.currentModel == roms.Model48K {
+		if pc&0xFE00 == 0x3C00 { // Fuse beta_pc_mask 0xfe00 / value 0x3c00 (48-class, beta_reset)
 			m.betaActive = true
 		}
-	case pc >= 0x4000:
-		m.betaActive = false
+		return
+	}
+	// 128-class (incl. Pentagon built-in): Fuse beta_pc_mask 0xff00 / value
+	// 0x3d00 (beta.c:209-210), gated by NOT_128_TYPE_OR_IS_48_TYPE.
+	if pc&0xFF00 == 0x3D00 && m.memoryPageReadMap[0] == m.betaBasicPage {
+		m.betaActive = true
+		if trapDbg {
+			fmt.Fprintf(os.Stderr, "TRAP-PAGE pc=%04X slot0=%d\n", pc, m.memoryPageReadMap[0])
+		}
 	}
 }
 
@@ -1348,6 +1446,15 @@ func (m *Memory) Reset() error {
 	// configuration that the OS toggles at runtime.
 	defaults := m.altROMReg & 0x0F
 	m.altROMReg = defaults | (defaults << 4)
+	// Fuse reloads the Beta partner ROM bank at every machine reset
+	// (pentagon_reset → machine_load_rom_bank); the partner uses its
+	// ROMCS window as scratch RAM, so reset must undo the scratch.
+	// Pentagon: pentagon_reset also re-asserts beta_active=1 (pentagon.c:
+	// 157) — the partner boots mapped over $0000 every reset.
+	if m.betaEnabled {
+		m.betaROM = m.betaROMBase
+		m.betaActive = m.currentModel == roms.ModelPentagon
+	}
 	if err := m.setupModel(m.currentModel); err != nil {
 		return err
 	}
@@ -1574,9 +1681,12 @@ func (m *Memory) readValue(addr uint16) byte {
 		}
 	}
 
-	// Beta Disk TR-DOS ROM override: while the Beta ROM is paged in it replaces
-	// the system ROM across $0000-$3FFF (classic models only — the Next never
-	// enables Beta and returns above).
+	// Beta Disk TR-DOS ROM override: while the Beta ROMCS is active the whole
+	// $0000-$3FFF window reads the TR-DOS ROM (Fuse memory_map_romcs_full —
+	// classic models only; the Next never enables Beta). Writes in the same
+	// window are DROPPED, not mirrored to RAM — Fuse's writebyte_internal
+	// discards writes to a non-writable ROMCS page (see the Write() comment;
+	// saving them anywhere corrupts the partner's view of its own ROM).
 	if m.betaActive && addr < 0x4000 {
 		return m.betaROM[addr]
 	}
@@ -1618,6 +1728,21 @@ func (m *Memory) readValue(addr uint16) byte {
 // slotBank shadow into banks 0..223; non-overridden slots use the
 // classic 16K dispatch.
 func (m *Memory) Write(addr uint16, val byte) {
+	// ZX_SCRATCHDBG: mirror of the Fuse oracle's ORACLE_SCRATCHDBG — logs
+	// every write to the TR-DOS glue scratch window $FF40-$FF5F so fork and
+	// oracle glue-state evolution can be diffed step by step (correlate with
+	// the interleaved ZX_OFDBG lines).
+	if scratchDbg && (addr >= 0xFF40 && addr < 0xFF60 || addr >= 0x5D1C && addr < 0x5D1F) {
+		pc := uint16(0)
+		if m.scratchPCFn != nil { pc = m.scratchPCFn() }
+		fmt.Fprintf(os.Stderr, "SCRATCHW $%04X=$%02X PC=$%04X\n", addr, val, pc)
+	}
+	// ZX_PTRDBG: trace writes to the TR-DOS workspace handler-pointer cells
+	// $5CF6..$5CFB — the partner patches these at init to relocate its
+	// handlers into low RAM; without the patch the glue pushes junk.
+	if ptrDbg && addr >= 0x5CF6 && addr < 0x5CFC {
+		fmt.Fprintf(os.Stderr, "PTRW $%04X=$%02X\n", addr, val)
+	}
 	if m.WriteObserver != nil {
 		// PC isn't directly available here; pass 0 — callers
 		// that want a PC must wire WriteObserver via a closure
@@ -1642,6 +1767,35 @@ func (m *Memory) Write(addr uint16, val byte) {
 	// owns $0000-$3FFF, so its RAM, the WD1770 and the PIA all take writes
 	// there. The 8 KB ROM itself absorbs them.
 	if m.opus != nil && addr < 0x4000 && m.opus.Write(addr, val) {
+		return
+	}
+	// Beta Disk TR-DOS window WRITE — DISCARDED while pinned. Fuse chain,
+	// verified 2026-11-19: beta_page → memory_map_romcs_full (beta.c:134-139)
+	// → memory_map_16k(0x0000, beta_memory_map_romcs, 0) — the third arg is
+	// PAGE_NUM, not a write flag (the "map_write=0" reading in an older fork
+	// comment was wrong: memory_map_8k_read_write installs read AND write,
+	// memory_pages.c:300-332). What discards the write is the write-time
+	// check in memory_writebyte_internal (memory_pages.c:507-511):
+	//
+	//	if( mapping->writable || (mapping->source != memory_source_none &&
+	//	                          settings_current.writable_roms) )
+	//
+	// beta's romcs pages come from machine_load_rom_bank with
+	// writable=0/source=rom, and writable_roms defaults to 0 (settings.c:305,
+	// oracle run had no --writable-roms) — so every <$4000 store in the pinned
+	// epoch is silently dropped. A previous fork revision routed these to RAM
+	// bank 5 (asymmetric: pops then read the pinned ROM, pushes vanished into
+	// RAM — the $1E39 junk-return cascade); mirroring into betaROM is equally
+	// wrong (Fuse's oracle: those stores never reach any array). The oracle's
+	// glue keeps SP ≥ $4000 for the whole pinned epoch (fork36 FF3A/FF34/
+	// FF28 SP walk all RAM), so losing these writes is Fuse-correct; if a
+	// fork run ever pushes SP below $4000 while pinned, the fault is the
+	// diverged flow upstream, NOT this discard — do not re-route the writes.
+	// Scoped to classic models: the Beta is classic-bus hardware (betaSupported
+	// excludes the Next); on the Next the bottom-16K belongs to divMMC /
+	// Alt-ROM / Multiface / config-mode, and an unscoped discard here made
+	// the state-save field detectors see ROM / AltROM0/1 / MFRAM as static.
+	if m.betaActive && addr < 0x4000 && m.currentModel != roms.ModelNext {
 		return
 	}
 	// divMMC overlay WRITE priority. Per zxnext.vhd's final memory mux

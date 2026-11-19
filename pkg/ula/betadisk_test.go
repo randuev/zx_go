@@ -84,8 +84,16 @@ func TestULABetaSectorReadEndToEnd(t *testing.T) {
 	u.SetBetaDisk(bd)
 
 	u.WritePort(0x00FF, 0x10|0x04) // drive 0, side 0, no reset
-	u.WritePort(0x005F, 1)         // sector 1
-	u.WritePort(0x001F, 0x80)      // Read Sector
+	// RESTORE with head load FIRST: on the Beta (WD_FLAG_BETA128) Fuse's
+	// disk_ready IS fdd_head_loaded (wd_fdc.c:198-201), and Type II/III
+	// gate on it before spinning (cr_write :1004) — a cold READ SECTOR
+	// with the head parked is rejected with sticky RNF on Fuse too.
+	// TR-DOS always RESTOREs before reading; the partner's first boot
+	// commands are exactly $08/$18 (fork49 census).
+	u.WritePort(0x001F, 0x18) // RESTORE H
+	u.ReadPort(0x001F)        // consume the restore completion INTRQ
+	u.WritePort(0x005F, 1)    // sector 1
+	u.WritePort(0x001F, 0x80) // Read Sector
 	for i := range want {
 		got, _ := u.ReadPort(0x007F)
 		if got != want[i] {

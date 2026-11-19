@@ -126,6 +126,12 @@ func isInterestingPort(addr uint16) bool {
 		return true
 	case 0xFE: // ULA: border, mic, speaker, keyboard rows
 		return true
+	case 0x1F, 0x3F, 0x5F, 0x7F, 0xFF: // Beta 128: command/status, track,
+		// sector, data, system — the full TR-DOS floppy register set. Without
+		// these the port trace reports "zero Beta traffic" on a machine whose
+		// DOS is in fact streaming commands (trace-filter artifact that sent
+		// the Pentagon boot hunt down the wrong path).
+		return true
 	}
 	switch addr {
 	case 0x7FFD, 0x1FFD: // 128K / +3 paging

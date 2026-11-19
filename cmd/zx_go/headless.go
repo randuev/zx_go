@@ -52,18 +52,21 @@ func runHeadless(f *cliFlags) {
 			os.Exit(1)
 		}
 		slog.Info("headless: mounted TR-DOS disk in drive A", "path", f.trdPath)
-		// A real Pentagon with a disk in drive A never shows the tape-first
-		// boot menu — the Beta interface is live at power-on and TR-DOS
-		// boots straight away (its own banner, then AUTOBOOT if flagged).
-		// The fork's boot chain otherwise parks the Pentagon menu in the
-		// Tape Loader and there is no key path from it to disk boot, so
-		// hand control to the TR-DOS ROM the same way hardware does.
-		if model == roms.ModelPentagon {
-			emu.mem.SetBetaActive(true)
-			emu.cpu.SP = 0x05E0
-			emu.cpu.PC = 0x0000
-			emu.cpu.IFF1, emu.cpu.IFF2 = false, false
-			slog.Info("headless: TR-DOS disk present — entering TR-DOS ROM at power-on")
+		// mountTRD has already run Fuse's ui_drive_autoload (beta.c:
+		// 403-417): reboot, $7FFD bit4 set (latching ram.current_rom so
+		// the $3Dxx/$4000 trap is LIVE, z80_ops.c:176), beta paged over
+		// $0000, PC=0 — the Pentagon boots the TR-DOS banner, then A>.
+		// ZX_TRDOS_AUTOBOOT=0 emulates the Beta switch "off": the interface
+		// stays wired, but the partner is paged out and bit4 is cleared so
+		// the trap can't page it back in — the Pentagon boot menu shows
+		// cleanly and the beta ports read $FF.
+		if model == roms.ModelPentagon && os.Getenv("ZX_TRDOS_AUTOBOOT") == "0" {
+			if bd := emu.betaDisk; bd != nil {
+				emu.mem.SetBetaActive(false)
+				p7, _, _ := emu.mem.GetPortState()
+				emu.mem.PageMemory(p7 & 0xEF) // clear bit4: trap stays dead
+			}
+			slog.Info("headless: autoboot disabled (ZX_TRDOS_AUTOBOOT=0) — Beta unpaged, booting Pentagon menu")
 		}
 	}
 	if f.tape != "" {
